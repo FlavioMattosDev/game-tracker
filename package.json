@@ -1,0 +1,31 @@
+{
+  "name": "gamevault-tracker",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "db:migrate": "node -e \"import('@netlify/database-dev').then(async ({ NetlifyDB }) => { const db = new NetlifyDB({ directory: '.netlify/db' }); await db.start(); try { const applied = await db.applyMigrations('netlify/database/migrations'); console.log('Applied migrations:', applied); } finally { await db.stop(); } })\"",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.13",
+    "@netlify/database": "^2.0.4",
+    "@netlify/functions": "^7.0.0",
+    "@netlify/identity": "^2.0.1",
+    "chart.js": "^4.6.3",
+    "html2canvas": "^1.4.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@netlify/vite-plugin": "^3.2.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

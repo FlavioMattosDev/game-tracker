@@ -1,0 +1,168 @@
+@layer tokens {
+  :root {
+    color-scheme: dark;
+
+    /* Typography */
+    --font-display: "Syne", system-ui, -apple-system, sans-serif;
+    --font-body: "Outfit", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    /* Surfaces (Dark-neon GameVault default) */
+    --bg: #07070c;
+    --surface: #0e0e1a;
+    --surface-elevated: #141426;
+    --card: #12121f;
+    --card-hover: #171728;
+    --modal: #0f0f1d;
+    --topbar-bg: rgba(7, 7, 12, 0.88);
+    --input-bg: rgba(255, 255, 255, 0.045);
+    --input-bg-focus: rgba(0, 255, 148, 0.04);
+    --subtle-bg: rgba(255, 255, 255, 0.04);
+    --subtle-bg-hover: rgba(255, 255, 255, 0.09);
+
+    /* Borders (WCAG 1.4.11 >= 3:1 for interactive controls) */
+    --border: rgba(255, 255, 255, 0.1);
+    --border2: rgba(255, 255, 255, 0.18);
+    --border-control: rgba(255, 255, 255, 0.28);
+
+    /* Text (WCAG 1.4.3 >= 4.5:1 on surfaces) */
+    --text: #eef2f8;
+    --text-secondary: #a1b0c4;
+    --muted: #8b9bb4;
+
+    /* Accents */
+    --green: #00ff94;
+    --green-fg: #07070c;
+    --green-soft: rgba(0, 255, 148, 0.13);
+    --green-border: rgba(0, 255, 148, 0.32);
+
+    --blue: #38bdf8;
+    --blue-soft: rgba(56, 189, 248, 0.13);
+    --blue-border: rgba(56, 189, 248, 0.32);
+
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.14);
+    --purple-border: rgba(167, 139, 250, 0.32);
+
+    --orange: #fb923c;
+    --pink: #f472b6;
+
+    --yellow: #fcd34d;
+    --yellow-soft: rgba(252, 211, 77, 0.14);
+    --yellow-border: rgba(252, 211, 77, 0.32);
+
+    --red: #f87171;
+    --red-fg: #07070c;
+    --red-soft: rgba(248, 113, 113, 0.13);
+    --red-border: rgba(248, 113, 113, 0.32);
+
+    --star-off: #4b5870;
+    --accent-focus: #00ff94;
+
+    /* Scrollbar */
+    --scrollbar-track: #0c0c16;
+    --scrollbar-thumb: #4b556b;
+
+    /* Skeleton */
+    --skeleton-tone: #1c1c30;
+    --skeleton-highlight: rgba(255, 255, 255, 0.08);
+
+    /* Shadows */
+    --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.5);
+    --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.72);
+    --backdrop-bg: rgba(3, 3, 8, 0.78);
+
+    /* Radii */
+    --radius-xs: 6px;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-xl: 20px;
+    --radius-pill: 999px;
+
+    /* Layout & Targets */
+    --container-max: 1280px;
+    --page-px: clamp(14px, 2.5vw, 28px);
+    --topbar-h: 60px;
+    --target-min: 32px;
+
+    /* Chart theme tokens */
+    --chart-text: #8b9bb4;
+    --chart-grid: rgba(255, 255, 255, 0.06);
+    --chart-border: #12121f;
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+
+    --bg: #f3f5fa;
+    --surface: #ffffff;
+    --surface-elevated: #f8fafd;
+    --card: #ffffff;
+    --card-hover: #f8fafc;
+    --modal: #ffffff;
+    --topbar-bg: rgba(243, 245, 250, 0.9);
+    --input-bg: #ffffff;
+    --input-bg-focus: #f0fdf7;
+    --subtle-bg: rgba(15, 23, 42, 0.045);
+    --subtle-bg-hover: rgba(15, 23, 42, 0.09);
+
+    --border: rgba(15, 23, 42, 0.11);
+    --border2: rgba(15, 23, 42, 0.2);
+    --border-control: rgba(15, 23, 42, 0.35);
+
+    --text: #0f172a;
+    --text-secondary: #334155;
+    --muted: #526075;
+
+    --green: #059669;
+    --green-fg: #ffffff;
+    --green-soft: rgba(5, 150, 105, 0.12);
+    --green-border: rgba(5, 150, 105, 0.35);
+
+    --blue: #0284c7;
+    --blue-soft: rgba(2, 132, 199, 0.12);
+    --blue-border: rgba(2, 132, 199, 0.32);
+
+    --purple: #6d28d9;
+    --purple-soft: rgba(109, 40, 217, 0.11);
+    --purple-border: rgba(109, 40, 217, 0.3);
+
+    --orange: #ea580c;
+    --pink: #db2777;
+
+    --yellow: #b45309;
+    --yellow-soft: rgba(180, 83, 9, 0.12);
+    --yellow-border: rgba(180, 83, 9, 0.3);
+
+    --red: #dc2626;
+    --red-fg: #ffffff;
+    --red-soft: rgba(220, 38, 38, 0.1);
+    --red-border: rgba(220, 38, 38, 0.3);
+
+    --star-off: #94a3b8;
+    --accent-focus: #059669;
+
+    --scrollbar-track: #e6eaf2;
+    --scrollbar-thumb: #7b879a;
+
+    --skeleton-tone: #e2e8f0;
+    --skeleton-highlight: rgba(255, 255, 255, 0.65);
+
+    --shadow-sm: 0 1px 4px rgba(15, 23, 42, 0.08);
+    --shadow-md: 0 10px 28px rgba(15, 23, 42, 0.12);
+    --shadow-lg: 0 24px 60px rgba(15, 23, 42, 0.22);
+    --backdrop-bg: rgba(15, 23, 42, 0.55);
+
+    --chart-text: #475569;
+    --chart-grid: rgba(15, 23, 42, 0.08);
+    --chart-border: #ffffff;
+  }
+
+  @media (pointer: coarse) {
+    :root {
+      --target-min: 44px;
+    }
+  }
+}
