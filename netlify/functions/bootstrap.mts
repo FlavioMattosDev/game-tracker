@@ -2,22 +2,17 @@ import type { Config, Context } from "@netlify/functions";
 import type { BootstrapResponse, UserMeta } from "../../src/types/models.ts";
 import { requireUser } from "../lib/auth.mts";
 import {
-  fetchUserLists,
-  fetchUserMeta,
-  fetchUserTags,
-  getDb,
-  rowToGame,
-  rowToUserMeta,
-  type GameRow,
-  type UserMetaRow,
-} from "../lib/db.mts";
-import {
   errorResponse,
   extractErrorMessage,
   jsonResponse,
   methodNotAllowed,
   readJsonBody,
 } from "../lib/http.mts";
+import {
+  readUserDoc,
+  StoreConcurrencyError,
+  updateUserDoc,
+} from "../lib/store.mts";
 import { userMetaPatchSchema } from "../lib/validation.mts";
 
 function isIgdbConfigured(): boolean {
@@ -41,12 +36,10 @@ export default async (req: Request, context: Context): Promise<Response> => {
   const { user } = auth;
 
   try {
-    const db = getDb();
-
     if (isMetaPath) {
       if (req.method === "GET") {
-        const meta = await fetchUserMeta(db, user.id);
-        return jsonResponse({ meta });
+        const { doc } = await readUserDoc(user.id);
+        return jsonResponse({ meta: doc.meta });
       }
       if (req.method !== "PATCH" && req.method !== "PUT") {
         return methodNotAllowed(["GET", "PATCH", "PUT"]);
@@ -57,52 +50,38 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
       const parsed = userMetaPatchSchema.safeParse(body.data);
       if (!parsed.success) {
-        return errorResponse("Dados de preferências inválidos.", 400, "VALIDATION_ERROR", parsed.error.flatten());
+        return errorResponse(
+          "Dados de preferências inválidos.",
+          400,
+          "VALIDATION_ERROR",
+          parsed.error.flatten(),
+        );
       }
 
-      const current = await fetchUserMeta(db, user.id);
-      const next: UserMeta = {
-        seeded: parsed.data.seeded ?? current.seeded,
-        annualGoal: parsed.data.annualGoal ?? current.annualGoal,
-        annualGoalYear: parsed.data.annualGoalYear ?? current.annualGoalYear ?? new Date().getFullYear(),
-        theme: parsed.data.theme ?? current.theme,
-        migratedFromLocalAt:
-          parsed.data.migratedFromLocalAt !== undefined
-            ? parsed.data.migratedFromLocalAt
-            : current.migratedFromLocalAt,
-        passportName:
-          parsed.data.passportName !== undefined
-            ? parsed.data.passportName || undefined
-            : current.passportName,
-      };
-      const now = Date.now();
+      const savedMeta = await updateUserDoc(user.id, (doc) => {
+        const current = doc.meta;
+        const next: UserMeta = {
+          seeded: parsed.data.seeded ?? current.seeded,
+          annualGoal: parsed.data.annualGoal ?? current.annualGoal,
+          annualGoalYear:
+            parsed.data.annualGoalYear ??
+            current.annualGoalYear ??
+            new Date().getFullYear(),
+          theme: parsed.data.theme ?? current.theme,
+          migratedFromLocalAt:
+            parsed.data.migratedFromLocalAt !== undefined
+              ? parsed.data.migratedFromLocalAt
+              : current.migratedFromLocalAt,
+          passportName:
+            parsed.data.passportName !== undefined
+              ? parsed.data.passportName || undefined
+              : current.passportName,
+        };
+        doc.meta = next;
+        return { doc, result: next };
+      });
 
-      const [saved] = await db.sql<UserMetaRow>`
-        INSERT INTO user_meta (
-          user_id, seeded, annual_goal, annual_goal_year, theme, migrated_from_local_at, passport_name, updated_at
-        )
-        VALUES (
-          ${user.id},
-          ${next.seeded},
-          ${next.annualGoal},
-          ${next.annualGoalYear ?? null},
-          ${next.theme},
-          ${next.migratedFromLocalAt},
-          ${next.passportName ?? null},
-          ${now}
-        )
-        ON CONFLICT (user_id) DO UPDATE SET
-          seeded = EXCLUDED.seeded,
-          annual_goal = EXCLUDED.annual_goal,
-          annual_goal_year = EXCLUDED.annual_goal_year,
-          theme = EXCLUDED.theme,
-          migrated_from_local_at = EXCLUDED.migrated_from_local_at,
-          passport_name = EXCLUDED.passport_name,
-          updated_at = EXCLUDED.updated_at
-        RETURNING user_id, seeded, annual_goal, annual_goal_year, theme, migrated_from_local_at, passport_name, updated_at
-      `;
-
-      return jsonResponse({ meta: rowToUserMeta(saved) });
+      return jsonResponse({ meta: savedMeta });
     }
 
     // GET /api/bootstrap
@@ -110,35 +89,29 @@ export default async (req: Request, context: Context): Promise<Response> => {
       return methodNotAllowed(["GET"]);
     }
 
-    const [gameRows, tags, lists, meta] = await Promise.all([
-      db.sql<GameRow>`
-        SELECT user_id, id, title, platform, status, rating, hours, color_idx, notes,
-               tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-        FROM games
-        WHERE user_id = ${user.id}
-        ORDER BY created_at DESC
-      `,
-      fetchUserTags(db, user.id),
-      fetchUserLists(db, user.id),
-      fetchUserMeta(db, user.id),
-    ]);
+    const { doc } = await readUserDoc(user.id);
+    const sortedGames = [...doc.games].sort((a, b) => b.createdAt - a.createdAt);
+    const sortedLists = [...doc.lists].sort((a, b) => b.createdAt - a.createdAt);
 
     const payload: BootstrapResponse = {
       user,
-      games: gameRows.map(rowToGame),
-      tags,
-      lists,
-      meta,
+      games: sortedGames,
+      tags: doc.tags,
+      lists: sortedLists,
+      meta: doc.meta,
       igdbConfigured: isIgdbConfigured(),
     };
 
     return jsonResponse(payload);
   } catch (err) {
+    if (err instanceof StoreConcurrencyError) {
+      return errorResponse(err.message, 409, "CONCURRENCY_RETRY_EXHAUSTED");
+    }
     console.error("[api/bootstrap] Error:", err);
     return errorResponse(
-      "Erro interno ao acessar o banco de dados.",
+      "Erro interno ao acessar o armazenamento.",
       500,
-      "DB_ERROR",
+      "STORAGE_ERROR",
       extractErrorMessage(err),
     );
   }

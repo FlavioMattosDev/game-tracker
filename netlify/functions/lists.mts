@@ -1,11 +1,6 @@
 import type { Config, Context } from "@netlify/functions";
+import type { GameList } from "../../src/types/models.ts";
 import { requireUser } from "../lib/auth.mts";
-import {
-  fetchSingleList,
-  fetchUserLists,
-  getDb,
-  type ListRow,
-} from "../lib/db.mts";
 import {
   conflictResponse,
   errorResponse,
@@ -14,6 +9,11 @@ import {
   methodNotAllowed,
   readJsonBody,
 } from "../lib/http.mts";
+import {
+  readUserDoc,
+  StoreConcurrencyError,
+  updateUserDoc,
+} from "../lib/store.mts";
 import {
   listCreateSchema,
   listEntryInputSchema,
@@ -39,12 +39,11 @@ export default async (req: Request, context: Context): Promise<Response> => {
   const isEntriesCollection = Boolean(listId && pathname.endsWith("/entries"));
 
   try {
-    const db = getDb();
-
     // /api/lists
     if (!listId) {
       if (req.method === "GET") {
-        const lists = await fetchUserLists(db, user.id);
+        const { doc } = await readUserDoc(user.id);
+        const lists = [...doc.lists].sort((a, b) => b.createdAt - a.createdAt);
         return jsonResponse({ lists });
       }
 
@@ -65,59 +64,38 @@ export default async (req: Request, context: Context): Promise<Response> => {
         const data = parsed.data;
         const id = data.id || crypto.randomUUID();
         const now = Date.now();
-        const createdAt = data.createdAt ?? now;
 
-        const client = await db.pool.connect();
-        try {
-          await client.query("BEGIN");
-          await client.query(
-            `INSERT INTO lists (user_id, id, name, description, color, version, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, 1, $6, $7)
-             ON CONFLICT (user_id, id) DO UPDATE SET
-               name = EXCLUDED.name,
-               description = EXCLUDED.description,
-               color = EXCLUDED.color,
-               version = lists.version + 1,
-               updated_at = EXCLUDED.updated_at`,
-            [user.id, id, data.name, data.description, data.color, createdAt, now],
+        const created = await updateUserDoc(user.id, (doc) => {
+          const existingIdx = doc.lists.findIndex((l) => l.id === id);
+          const prev = existingIdx >= 0 ? doc.lists[existingIdx] : undefined;
+
+          // Merge unique entries by entryKey
+          const entryMap = new Map(
+            (prev?.entries ?? []).map((e) => [e.entryKey, e]),
           );
-
-          for (let i = 0; i < data.entries.length; i++) {
-            const e = data.entries[i];
-            await client.query(
-              `INSERT INTO list_entries (
-                user_id, list_id, entry_key, source, game_id, igdb_id, igdb_data, title, cover_url, position, added_at
-               )
-               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
-               ON CONFLICT (user_id, list_id, entry_key) DO UPDATE SET
-                 igdb_data = EXCLUDED.igdb_data,
-                 title = EXCLUDED.title,
-                 cover_url = EXCLUDED.cover_url`,
-              [
-                user.id,
-                id,
-                e.entryKey,
-                e.source,
-                e.gameId ?? null,
-                e.igdbId ?? null,
-                e.igdbData ? JSON.stringify(e.igdbData) : null,
-                e.title ?? null,
-                e.coverUrl ?? null,
-                i,
-                e.addedAt ?? now,
-              ],
-            );
+          for (const e of data.entries) {
+            entryMap.set(e.entryKey, e);
           }
 
-          await client.query("COMMIT");
-        } catch (err) {
-          await client.query("ROLLBACK");
-          throw err;
-        } finally {
-          client.release();
-        }
+          const record: GameList = {
+            id,
+            name: data.name,
+            description: data.description,
+            color: data.color,
+            entries: [...entryMap.values()],
+            createdAt: prev?.createdAt ?? data.createdAt ?? now,
+            updatedAt: now,
+            version: prev ? (prev.version ?? 1) + 1 : 1,
+          };
 
-        const created = await fetchSingleList(db, user.id, id);
+          if (existingIdx >= 0) {
+            doc.lists[existingIdx] = record;
+          } else {
+            doc.lists.unshift(record);
+          }
+          return { doc, result: record };
+        });
+
         return jsonResponse({ list: created }, 201);
       }
 
@@ -135,22 +113,18 @@ export default async (req: Request, context: Context): Promise<Response> => {
         return errorResponse("Chave de entrada inválida.", 400, "VALIDATION_ERROR");
       }
 
-      const existing = await fetchSingleList(db, user.id, listId);
-      if (!existing) {
+      const updated = await updateUserDoc<GameList | null>(user.id, (doc) => {
+        const list = doc.lists.find((l) => l.id === listId);
+        if (!list) return { doc, result: null, write: false };
+        list.entries = list.entries.filter((e) => e.entryKey !== entryKey);
+        list.updatedAt = Date.now();
+        list.version = (list.version ?? 1) + 1;
+        return { doc, result: list };
+      });
+
+      if (!updated) {
         return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
       }
-
-      await db.sql`
-        DELETE FROM list_entries
-        WHERE user_id = ${user.id} AND list_id = ${listId} AND entry_key = ${entryKey}
-      `;
-      await db.sql`
-        UPDATE lists
-        SET updated_at = ${Date.now()}, version = version + 1
-        WHERE user_id = ${user.id} AND id = ${listId}
-      `;
-
-      const updated = await fetchSingleList(db, user.id, listId);
       return jsonResponse({ list: updated });
     }
 
@@ -158,11 +132,6 @@ export default async (req: Request, context: Context): Promise<Response> => {
     if (isEntriesCollection) {
       if (req.method !== "POST") {
         return methodNotAllowed(["POST"]);
-      }
-
-      const existing = await fetchSingleList(db, user.id, listId);
-      if (!existing) {
-        return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
       }
 
       const body = await readJsonBody(req, 128 * 1024);
@@ -178,46 +147,40 @@ export default async (req: Request, context: Context): Promise<Response> => {
         );
       }
 
-      const e = parsed.data;
-      const now = Date.now();
-      const igdbJson = e.igdbData ? JSON.stringify(e.igdbData) : null;
-      const nextPos = existing.entries.length;
+      const entry = parsed.data;
+      const updated = await updateUserDoc<GameList | null>(user.id, (doc) => {
+        const list = doc.lists.find((l) => l.id === listId);
+        if (!list) return { doc, result: null, write: false };
 
-      await db.sql`
-        INSERT INTO list_entries (
-          user_id, list_id, entry_key, source, game_id, igdb_id, igdb_data, title, cover_url, position, added_at
-        )
-        VALUES (
-          ${user.id},
-          ${listId},
-          ${e.entryKey},
-          ${e.source},
-          ${e.gameId ?? null},
-          ${e.igdbId ?? null},
-          ${igdbJson}::jsonb,
-          ${e.title ?? null},
-          ${e.coverUrl ?? null},
-          ${nextPos},
-          ${e.addedAt ?? now}
-        )
-        ON CONFLICT (user_id, list_id, entry_key) DO UPDATE SET
-          igdb_data = COALESCE(EXCLUDED.igdb_data, list_entries.igdb_data),
-          title = COALESCE(EXCLUDED.title, list_entries.title),
-          cover_url = COALESCE(EXCLUDED.cover_url, list_entries.cover_url)
-      `;
-      await db.sql`
-        UPDATE lists
-        SET updated_at = ${now}, version = version + 1
-        WHERE user_id = ${user.id} AND id = ${listId}
-      `;
+        const existingIdx = list.entries.findIndex(
+          (e) => e.entryKey === entry.entryKey,
+        );
+        if (existingIdx >= 0) {
+          const prev = list.entries[existingIdx];
+          list.entries[existingIdx] = {
+            ...prev,
+            igdbData: entry.igdbData ?? prev.igdbData,
+            title: entry.title ?? prev.title,
+            coverUrl: entry.coverUrl ?? prev.coverUrl,
+          };
+        } else {
+          list.entries.push(entry);
+        }
+        list.updatedAt = Date.now();
+        list.version = (list.version ?? 1) + 1;
+        return { doc, result: list };
+      });
 
-      const updated = await fetchSingleList(db, user.id, listId);
+      if (!updated) {
+        return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
+      }
       return jsonResponse({ list: updated });
     }
 
     // /api/lists/:id
     if (req.method === "GET") {
-      const list = await fetchSingleList(db, user.id, listId);
+      const { doc } = await readUserDoc(user.id);
+      const list = doc.lists.find((l) => l.id === listId);
       if (!list) return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
       return jsonResponse({ list });
     }
@@ -236,59 +199,56 @@ export default async (req: Request, context: Context): Promise<Response> => {
         );
       }
 
-      const existing = await fetchSingleList(db, user.id, listId);
-      if (!existing) return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
-
       const patch = parsed.data;
-      if (patch.version !== undefined && patch.version !== existing.version) {
-        return conflictResponse(existing);
+      type UpdateOutcome =
+        | { kind: "ok"; list: GameList }
+        | { kind: "not_found" }
+        | { kind: "conflict"; current: GameList };
+
+      const outcome = await updateUserDoc<UpdateOutcome>(user.id, (doc) => {
+        const idx = doc.lists.findIndex((l) => l.id === listId);
+        if (idx < 0) return { doc, result: { kind: "not_found" }, write: false };
+
+        const existing = doc.lists[idx];
+        const currentVersion = existing.version ?? 1;
+        if (patch.version !== undefined && patch.version !== currentVersion) {
+          return {
+            doc,
+            result: { kind: "conflict", current: existing },
+            write: false,
+          };
+        }
+
+        const updated: GameList = {
+          ...existing,
+          name: patch.name ?? existing.name,
+          description: patch.description ?? existing.description,
+          color: patch.color ?? existing.color,
+          updatedAt: Date.now(),
+          version: currentVersion + 1,
+        };
+        doc.lists[idx] = updated;
+        return { doc, result: { kind: "ok", list: updated } };
+      });
+
+      if (outcome.kind === "not_found") {
+        return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
       }
-
-      const nextName = patch.name ?? existing.name;
-      const nextDesc = patch.description ?? existing.description;
-      const nextColor = patch.color ?? existing.color;
-      const now = Date.now();
-
-      const updatedRows =
-        patch.version !== undefined
-          ? await db.sql<ListRow>`
-              UPDATE lists
-              SET name = ${nextName},
-                  description = ${nextDesc},
-                  color = ${nextColor},
-                  version = version + 1,
-                  updated_at = ${now}
-              WHERE user_id = ${user.id} AND id = ${listId} AND version = ${patch.version}
-              RETURNING user_id, id, name, description, color, version, created_at, updated_at
-            `
-          : await db.sql<ListRow>`
-              UPDATE lists
-              SET name = ${nextName},
-                  description = ${nextDesc},
-                  color = ${nextColor},
-                  version = version + 1,
-                  updated_at = ${now}
-              WHERE user_id = ${user.id} AND id = ${listId}
-              RETURNING user_id, id, name, description, color, version, created_at, updated_at
-            `;
-
-      if (!updatedRows.length) {
-        const latest = await fetchSingleList(db, user.id, listId);
-        if (!latest) return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
-        return conflictResponse(latest);
+      if (outcome.kind === "conflict") {
+        return conflictResponse(outcome.current);
       }
-
-      const updated = await fetchSingleList(db, user.id, listId);
-      return jsonResponse({ list: updated });
+      return jsonResponse({ list: outcome.list });
     }
 
     if (req.method === "DELETE") {
-      const deleted = await db.sql<{ id: string }>`
-        DELETE FROM lists
-        WHERE user_id = ${user.id} AND id = ${listId}
-        RETURNING id
-      `;
-      if (!deleted.length) {
+      const deleted = await updateUserDoc(user.id, (doc) => {
+        const before = doc.lists.length;
+        doc.lists = doc.lists.filter((l) => l.id !== listId);
+        const removed = doc.lists.length < before;
+        return { doc, result: removed, write: removed };
+      });
+
+      if (!deleted) {
         return errorResponse("Lista não encontrada.", 404, "NOT_FOUND");
       }
       return jsonResponse({ ok: true, id: listId });
@@ -296,11 +256,14 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     return methodNotAllowed(["GET", "PUT", "PATCH", "DELETE"]);
   } catch (err) {
+    if (err instanceof StoreConcurrencyError) {
+      return errorResponse(err.message, 409, "CONCURRENCY_RETRY_EXHAUSTED");
+    }
     console.error("[api/lists] Error:", err);
     return errorResponse(
       "Erro ao gerenciar listas.",
       500,
-      "DB_ERROR",
+      "STORAGE_ERROR",
       extractErrorMessage(err),
     );
   }

@@ -1,20 +1,20 @@
 # GameVault — Rastreador de Jogos
 
-Aplicativo web moderno para organizar sua biblioteca de jogos, listas personalizadas, estatísticas, meta anual, calendário de lançamentos (via IGDB) e Gaming Passport — pronto para hospedagem na **Netlify** com **Netlify Database (Postgres)**, **Netlify Identity** e proxy seguro **IGDB**, mantendo fallback offline em `localStorage`.
+Aplicativo web moderno para organizar sua biblioteca de jogos, listas personalizadas, estatísticas, meta anual, calendário de lançamentos (via IGDB) e Gaming Passport — pronto para hospedagem gratuita na **Netlify** com **Netlify Blobs** (consistência forte e isolamento por contexto), **Netlify Identity** e proxy seguro **IGDB**, mantendo fallback offline em `localStorage`.
 
 ---
 
 ## Arquitetura
 
 - **Frontend**: Vite + TypeScript modular (`src/`), CSS moderno em camadas (`@layer`) com suporte a tema Escuro e Claro, acessibilidade WCAG 2.2 AA e diálogos nativos `<dialog>`.
-- **Banco de Dados**: **Netlify Database** (Postgres gerenciado via `@netlify/database`), com migrações automáticas em `netlify/database/migrations/`.
-- **Autenticação**: **Netlify Identity** (`@netlify/identity`), com verificação server-side via `getUser()` nas Netlify Functions v2 e isolamento por `user_id` em todas as tabelas.
+- **Armazenamento Persistente**: **Netlify Blobs** (`@netlify/blobs`) com `consistency: "strong"`, stores isolados por contexto (`gamevault-data-<CONTEXT>` para que Deploy Previews nunca sobrescrevam produção) e escrita condicional atômica via ETag (`onlyIfMatch` / `onlyIfNew` com retry automático). Funciona no **plano Free** da Netlify, sem necessidade de banco externo ou migrações.
+- **Autenticação**: **Netlify Identity** (`@netlify/identity`), com verificação server-side via `getUser()` nas Netlify Functions v2 e isolamento por chave `user:<userId>`.
 - **API Serverless**: Netlify Functions v2 (`netlify/functions/`) em TypeScript (`.mts`):
   - `GET /api/bootstrap` & `PATCH /api/meta` — carga inicial única + preferências/meta anual
   - `GET/POST /api/games` & `GET/PUT/PATCH/DELETE /api/games/:id` — CRUD com controle de concorrência otimista (`version`)
   - `GET/POST /api/tags` & `DELETE /api/tags/:name` — biblioteca global de tags com deduplicação insensível a acentos/maiúsculas
   - `GET/POST /api/lists`, `PUT/PATCH/DELETE /api/lists/:id`, `POST /api/lists/:id/entries`, `DELETE /api/lists/:id/entries/:entryKey` — listas aceitando tanto jogos da biblioteca quanto da IGDB
-  - `GET /api/backup` & `POST /api/backup/import` — exportação v2 e importação transacional (compatível com backups v1 e v2 nos modos `merge` e `replace`)
+  - `GET /api/backup` & `POST /api/backup/import` — exportação v2 e importação atômica (compatível com backups v1 e v2 nos modos `merge` e `replace`)
   - `POST /api/igdb` — proxy server-side para Twitch/IGDB com cache em `@netlify/blobs` (e fallback em memória), eliminando proxies CORS de terceiros e mantendo segredos fora do navegador
 
 ---
@@ -22,7 +22,7 @@ Aplicativo web moderno para organizar sua biblioteca de jogos, listas personaliz
 ## Desenvolvimento Local
 
 ### Pré-requisitos
-- **Node.js 20.12.2+** (recomendado Node 24) e **npm**
+- **Node.js 20+** (recomendado Node 24) e **npm**
 
 > **Windows**: se `node`/`npm` não estiverem no `PATH` padrão do PowerShell, adicione-os na sessão:
 > ```powershell
@@ -39,21 +39,15 @@ Aplicativo web moderno para organizar sua biblioteca de jogos, listas personaliz
    cp .env.example .env
    ```
    > Nunca faça commit do arquivo `.env` (já está no `.gitignore`).
-3. Aplique as migrações no banco Postgres local (antes do primeiro `npm run dev`):
-   ```bash
-   npm run db:migrate
-   # ou, com a Netlify CLI:
-   npx netlify-cli database migrations apply
-   ```
-4. Inicie o servidor de desenvolvimento (o `@netlify/vite-plugin` emula Functions, Banco de Dados, Blobs e variáveis de ambiente automaticamente):
+3. Inicie o servidor de desenvolvimento (o `@netlify/vite-plugin` emula Functions, Blobs e variáveis de ambiente automaticamente — sem precisar de migrações):
    ```bash
    npm run dev
    ```
 
-> **Nota sobre autenticação local**: o Netlify Identity não executa localmente sob `vite`/`netlify dev`. Em ambiente de desenvolvimento (`NETLIFY_DEV=true` / `CONTEXT=dev`), as Functions usam automaticamente um usuário local simulado (`local-dev-user`) para que você possa testar todo o fluxo de persistência. Para testar login, cadastro, convites e OAuth reais, use um **Deploy Preview** na Netlify.
+> **Nota sobre autenticação local**: o Netlify Identity não executa localmente sob `vite`/`netlify dev`. Em ambiente de desenvolvimento (`NETLIFY_DEV=true` / `CONTEXT=dev`), as Functions usam automaticamente um usuário local simulado (`local-dev-user`) para que você possa testar todo o fluxo de persistência com Netlify Blobs local. Para testar login, cadastro, convites e OAuth reais, use um **Deploy Preview** ou a URL de produção na Netlify.
 
 ### Scripts disponíveis
-- `npm run dev` — servidor de desenvolvimento Vite + emulação Netlify
+- `npm run dev` — servidor de desenvolvimento Vite + emulação Netlify (Functions + Blobs)
 - `npm run build` — build de produção em `dist/`
 - `npm run preview` — prévia do build estático
 - `npm run typecheck` — verificação de tipos TypeScript (`tsc --noEmit`)
@@ -65,14 +59,13 @@ Aplicativo web moderno para organizar sua biblioteca de jogos, listas personaliz
 
 ### 1. Publicar o repositório (Deploy Contínuo via Git — recomendado)
 1. Suba o projeto para um repositório Git (GitHub, GitLab ou Bitbucket). Verifique que `.netlify/` e `.env` estão no `.gitignore`.
-2. No painel da Netlify, crie um novo projeto conectando o repositório. As configurações de build (`npm run build` → `dist`) e Functions (`netlify/functions`) são lidas automaticamente do `netlify.toml`.
-3. A presença de `@netlify/database` no `package.json` provisiona o Postgres automaticamente (requer um **plano baseado em créditos** da Netlify) e aplica `netlify/database/migrations/` antes de publicar.
+2. No painel da Netlify, crie ou conecte o projeto ao repositório. As configurações de build (`npm run build` → `dist`) e Functions (`netlify/functions`) são lidas automaticamente do `netlify.toml`.
+3. O **Netlify Blobs** é habilitado automaticamente em todas as contas Netlify — zero configuração extra de banco de dados.
 
 > **Deploy manual via CLI (alternativa)**:
 > ```bash
 > npx netlify-cli link
-> npx netlify-cli deploy        # primeiro faça um preview deploy para provisionar o banco
-> npx netlify-cli deploy --prod # publique em produção
+> npx netlify-cli deploy --prod
 > ```
 > *Aviso*: em sites com Deploy Contínuo via Git conectado, o próximo push na branch principal substituirá um deploy manual `--prod`.
 

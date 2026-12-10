@@ -2,14 +2,6 @@ import type { Config, Context } from "@netlify/functions";
 import type { BackupImportResponse, BackupPayloadV2 } from "../../src/types/models.ts";
 import { requireUser } from "../lib/auth.mts";
 import {
-  fetchUserLists,
-  fetchUserMeta,
-  fetchUserTags,
-  getDb,
-  rowToGame,
-  type GameRow,
-} from "../lib/db.mts";
-import {
   errorResponse,
   extractErrorMessage,
   jsonResponse,
@@ -17,9 +9,13 @@ import {
   readJsonBody,
 } from "../lib/http.mts";
 import {
+  readUserDoc,
+  StoreConcurrencyError,
+  updateUserDoc,
+} from "../lib/store.mts";
+import {
   backupImportSchema,
   dedupeTags,
-  normalizeTagKey,
   sanitizeImportedGame,
   sanitizeImportedList,
 } from "../lib/validation.mts";
@@ -35,31 +31,17 @@ export default async (req: Request, context: Context): Promise<Response> => {
   const isImportPath = new URL(req.url).pathname === "/api/backup/import";
 
   try {
-    const db = getDb();
-
     if (!isImportPath) {
       if (req.method !== "GET") return methodNotAllowed(["GET"]);
 
-      const [gameRows, tags, lists, meta] = await Promise.all([
-        db.sql<GameRow>`
-          SELECT user_id, id, title, platform, status, rating, hours, color_idx, notes,
-                 tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-          FROM games
-          WHERE user_id = ${user.id}
-          ORDER BY created_at DESC
-        `,
-        fetchUserTags(db, user.id),
-        fetchUserLists(db, user.id),
-        fetchUserMeta(db, user.id),
-      ]);
-
+      const { doc } = await readUserDoc(user.id);
       const payload: BackupPayloadV2 = {
         version: 2,
         exportedAt: new Date().toISOString(),
-        games: gameRows.map(rowToGame),
-        tags,
-        lists,
-        meta,
+        games: [...doc.games].sort((a, b) => b.createdAt - a.createdAt),
+        tags: doc.tags,
+        lists: [...doc.lists].sort((a, b) => b.createdAt - a.createdAt),
+        meta: doc.meta,
       };
       return jsonResponse(payload);
     }
@@ -85,9 +67,9 @@ export default async (req: Request, context: Context): Promise<Response> => {
       .map(sanitizeImportedGame)
       .filter((g): g is NonNullable<typeof g> => g !== null);
 
-    // Deduplicate games by id (latest entry wins)
-    const gameMap = new Map(cleanGames.map((g) => [g.id, g]));
-    const uniqueGames = [...gameMap.values()];
+    // Deduplicate imported games by id
+    const importedGameMap = new Map(cleanGames.map((g) => [g.id, g]));
+    const uniqueGames = [...importedGameMap.values()];
 
     const allTagCandidates = [
       ...parsed.data.tags,
@@ -98,155 +80,83 @@ export default async (req: Request, context: Context): Promise<Response> => {
     const cleanLists = parsed.data.lists
       .map(sanitizeImportedList)
       .filter((l): l is NonNullable<typeof l> => l !== null);
-    const listMap = new Map(cleanLists.map((l) => [l.id, l]));
-    const uniqueLists = [...listMap.values()];
+    const importedListMap = new Map(cleanLists.map((l) => [l.id, l]));
+    const uniqueLists = [...importedListMap.values()];
 
     const now = Date.now();
-    const client = await db.pool.connect();
 
-    try {
-      await client.query("BEGIN");
-
+    await updateUserDoc(user.id, (doc) => {
       if (mode === "replace") {
-        await client.query("DELETE FROM list_entries WHERE user_id = $1", [user.id]);
-        await client.query("DELETE FROM lists WHERE user_id = $1", [user.id]);
-        await client.query("DELETE FROM games WHERE user_id = $1", [user.id]);
-        await client.query("DELETE FROM user_tags WHERE user_id = $1", [user.id]);
-      }
-
-      for (const g of uniqueGames) {
-        await client.query(
-          `INSERT INTO games (
-            user_id, id, title, platform, status, rating, hours, color_idx, notes,
-            tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-          )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14::jsonb, 1, $15, $16)
-          ON CONFLICT (user_id, id) DO UPDATE SET
-            title = EXCLUDED.title,
-            platform = EXCLUDED.platform,
-            status = EXCLUDED.status,
-            rating = EXCLUDED.rating,
-            hours = EXCLUDED.hours,
-            color_idx = EXCLUDED.color_idx,
-            notes = EXCLUDED.notes,
-            tags = EXCLUDED.tags,
-            date_start = EXCLUDED.date_start,
-            date_end = EXCLUDED.date_end,
-            cover_url = EXCLUDED.cover_url,
-            igdb = EXCLUDED.igdb,
-            version = games.version + 1,
-            updated_at = EXCLUDED.updated_at`,
-          [
-            user.id,
-            g.id,
-            g.title,
-            g.platform,
-            g.status,
-            g.rating,
-            g.hours,
-            g.colorIdx,
-            g.notes,
-            JSON.stringify(g.tags ?? []),
-            g.dateStart ?? null,
-            g.dateEnd ?? null,
-            g.coverUrl ?? null,
-            g.igdb ? JSON.stringify(g.igdb) : null,
-            g.createdAt,
-            now,
-          ],
-        );
-      }
-
-      for (let i = 0; i < cleanTags.length; i++) {
-        const tag = cleanTags[i];
-        const key = normalizeTagKey(tag);
-        if (!key) continue;
-        await client.query(
-          `INSERT INTO user_tags (user_id, name, name_lower, created_at)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (user_id, name_lower) DO NOTHING`,
-          [user.id, tag, key, now + i],
-        );
-      }
-
-      for (const l of uniqueLists) {
-        await client.query(
-          `INSERT INTO lists (user_id, id, name, description, color, version, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, 1, $6, $7)
-           ON CONFLICT (user_id, id) DO UPDATE SET
-             name = EXCLUDED.name,
-             description = EXCLUDED.description,
-             color = EXCLUDED.color,
-             version = lists.version + 1,
-             updated_at = EXCLUDED.updated_at`,
-          [user.id, l.id, l.name, l.description, l.color, l.createdAt, now],
-        );
-
-        for (let i = 0; i < l.entries.length; i++) {
-          const e = l.entries[i];
-          await client.query(
-            `INSERT INTO list_entries (
-              user_id, list_id, entry_key, source, game_id, igdb_id, igdb_data, title, cover_url, position, added_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
-            ON CONFLICT (user_id, list_id, entry_key) DO UPDATE SET
-              igdb_data = COALESCE(EXCLUDED.igdb_data, list_entries.igdb_data),
-              title = COALESCE(EXCLUDED.title, list_entries.title),
-              cover_url = COALESCE(EXCLUDED.cover_url, list_entries.cover_url)`,
-            [
-              user.id,
-              l.id,
-              e.entryKey,
-              e.source,
-              e.gameId ?? null,
-              e.igdbId ?? null,
-              e.igdbData ? JSON.stringify(e.igdbData) : null,
-              e.title ?? null,
-              e.coverUrl ?? null,
-              i,
-              e.addedAt ?? now,
-            ],
-          );
+        doc.games = uniqueGames.map((g) => ({ ...g, updatedAt: now, version: 1 }));
+        doc.tags = cleanTags;
+        doc.lists = uniqueLists.map((l) => ({ ...l, updatedAt: now, version: 1 }));
+      } else {
+        // Merge games by id
+        const gameMap = new Map(doc.games.map((g) => [g.id, g]));
+        for (const g of uniqueGames) {
+          const prev = gameMap.get(g.id);
+          gameMap.set(g.id, {
+            ...g,
+            updatedAt: now,
+            version: prev ? (prev.version ?? 1) + 1 : 1,
+          });
         }
+        doc.games = [...gameMap.values()].sort((a, b) => b.createdAt - a.createdAt);
+
+        // Merge tags case/accent-insensitively
+        doc.tags = dedupeTags([...doc.tags, ...cleanTags]);
+
+        // Merge lists by id and list entries by entryKey
+        const listMap = new Map(doc.lists.map((l) => [l.id, l]));
+        for (const l of uniqueLists) {
+          const prev = listMap.get(l.id);
+          if (!prev) {
+            listMap.set(l.id, { ...l, updatedAt: now, version: 1 });
+          } else {
+            const entryMap = new Map(prev.entries.map((e) => [e.entryKey, e]));
+            for (const e of l.entries) {
+              const prevEntry = entryMap.get(e.entryKey);
+              entryMap.set(e.entryKey, {
+                ...prevEntry,
+                ...e,
+                igdbData: e.igdbData ?? prevEntry?.igdbData,
+                title: e.title ?? prevEntry?.title,
+                coverUrl: e.coverUrl ?? prevEntry?.coverUrl,
+              });
+            }
+            listMap.set(l.id, {
+              ...prev,
+              name: l.name,
+              description: l.description,
+              color: l.color,
+              entries: [...entryMap.values()],
+              updatedAt: now,
+              version: (prev.version ?? 1) + 1,
+            });
+          }
+        }
+        doc.lists = [...listMap.values()].sort((a, b) => b.createdAt - a.createdAt);
       }
 
-      // Mark user as seeded (and record migration timestamp if provided)
-      await client.query(
-        `INSERT INTO user_meta (
-          user_id, seeded, annual_goal, annual_goal_year, theme, migrated_from_local_at, passport_name, updated_at
-        )
-        VALUES ($1, TRUE, $2, $3, $4, $5, $6, $7)
-        ON CONFLICT (user_id) DO UPDATE SET
-          seeded = TRUE,
-          annual_goal = COALESCE($8, user_meta.annual_goal),
-          annual_goal_year = COALESCE($9, user_meta.annual_goal_year),
-          theme = COALESCE($10, user_meta.theme),
-          migrated_from_local_at = COALESCE($11, user_meta.migrated_from_local_at),
-          passport_name = COALESCE($12, user_meta.passport_name),
-          updated_at = EXCLUDED.updated_at`,
-        [
-          user.id,
-          meta?.annualGoal ?? 0,
-          meta?.annualGoalYear ?? new Date().getFullYear(),
-          meta?.theme ?? "dark",
-          meta?.migratedFromLocalAt ?? null,
-          meta?.passportName ?? null,
-          now,
-          meta?.annualGoal ?? null,
-          meta?.annualGoalYear ?? null,
-          meta?.theme ?? null,
-          meta?.migratedFromLocalAt ?? null,
-          meta?.passportName ?? null,
-        ],
-      );
+      // Mark user as seeded and apply optional meta fields
+      doc.meta = {
+        ...doc.meta,
+        seeded: true,
+        annualGoal: meta?.annualGoal ?? doc.meta.annualGoal,
+        annualGoalYear: meta?.annualGoalYear ?? doc.meta.annualGoalYear,
+        theme: meta?.theme ?? doc.meta.theme,
+        migratedFromLocalAt:
+          meta?.migratedFromLocalAt !== undefined
+            ? meta.migratedFromLocalAt
+            : doc.meta.migratedFromLocalAt,
+        passportName:
+          meta?.passportName !== undefined
+            ? meta.passportName || undefined
+            : doc.meta.passportName,
+      };
 
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
+      return { doc, result: true };
+    });
 
     const res: BackupImportResponse = {
       ok: true,
@@ -259,11 +169,14 @@ export default async (req: Request, context: Context): Promise<Response> => {
     };
     return jsonResponse(res);
   } catch (err) {
+    if (err instanceof StoreConcurrencyError) {
+      return errorResponse(err.message, 409, "CONCURRENCY_RETRY_EXHAUSTED");
+    }
     console.error("[api/backup] Error:", err);
     return errorResponse(
       "Erro ao processar backup.",
       500,
-      "DB_ERROR",
+      "STORAGE_ERROR",
       extractErrorMessage(err),
     );
   }

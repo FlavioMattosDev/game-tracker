@@ -1,6 +1,6 @@
 import type { Config, Context } from "@netlify/functions";
+import type { Game } from "../../src/types/models.ts";
 import { requireUser } from "../lib/auth.mts";
-import { getDb, rowToGame, type GameRow } from "../lib/db.mts";
 import {
   conflictResponse,
   errorResponse,
@@ -9,6 +9,11 @@ import {
   methodNotAllowed,
   readJsonBody,
 } from "../lib/http.mts";
+import {
+  readUserDoc,
+  StoreConcurrencyError,
+  updateUserDoc,
+} from "../lib/store.mts";
 import { gameCreateSchema, gameUpdateSchema } from "../lib/validation.mts";
 
 export default async (req: Request, context: Context): Promise<Response> => {
@@ -19,19 +24,12 @@ export default async (req: Request, context: Context): Promise<Response> => {
   const gameId = context.params?.id?.trim();
 
   try {
-    const db = getDb();
-
     // Collection routes: /api/games
     if (!gameId) {
       if (req.method === "GET") {
-        const rows = await db.sql<GameRow>`
-          SELECT user_id, id, title, platform, status, rating, hours, color_idx, notes,
-                 tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-          FROM games
-          WHERE user_id = ${user.id}
-          ORDER BY created_at DESC
-        `;
-        return jsonResponse({ games: rows.map(rowToGame) });
+        const { doc } = await readUserDoc(user.id);
+        const games = [...doc.games].sort((a, b) => b.createdAt - a.createdAt);
+        return jsonResponse({ games });
       }
 
       if (req.method === "POST") {
@@ -51,54 +49,38 @@ export default async (req: Request, context: Context): Promise<Response> => {
         const g = parsed.data;
         const id = g.id || crypto.randomUUID();
         const now = Date.now();
-        const createdAt = g.createdAt ?? now;
-        const tagsJson = JSON.stringify(g.tags ?? []);
-        const igdbJson = g.igdb ? JSON.stringify(g.igdb) : null;
 
-        const [inserted] = await db.sql<GameRow>`
-          INSERT INTO games (
-            user_id, id, title, platform, status, rating, hours, color_idx, notes,
-            tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-          )
-          VALUES (
-            ${user.id},
-            ${id},
-            ${g.title},
-            ${g.platform},
-            ${g.status},
-            ${g.rating},
-            ${g.hours},
-            ${g.colorIdx},
-            ${g.notes},
-            ${tagsJson}::jsonb,
-            ${g.dateStart ?? null},
-            ${g.dateEnd ?? null},
-            ${g.coverUrl ?? null},
-            ${igdbJson}::jsonb,
-            1,
-            ${createdAt},
-            ${now}
-          )
-          ON CONFLICT (user_id, id) DO UPDATE SET
-            title = EXCLUDED.title,
-            platform = EXCLUDED.platform,
-            status = EXCLUDED.status,
-            rating = EXCLUDED.rating,
-            hours = EXCLUDED.hours,
-            color_idx = EXCLUDED.color_idx,
-            notes = EXCLUDED.notes,
-            tags = EXCLUDED.tags,
-            date_start = EXCLUDED.date_start,
-            date_end = EXCLUDED.date_end,
-            cover_url = EXCLUDED.cover_url,
-            igdb = EXCLUDED.igdb,
-            version = games.version + 1,
-            updated_at = EXCLUDED.updated_at
-          RETURNING user_id, id, title, platform, status, rating, hours, color_idx, notes,
-                    tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-        `;
+        const saved = await updateUserDoc(user.id, (doc) => {
+          const existingIdx = doc.games.findIndex((x) => x.id === id);
+          const prev = existingIdx >= 0 ? doc.games[existingIdx] : undefined;
+          const record: Game = {
+            id,
+            title: g.title,
+            platform: g.platform,
+            status: g.status,
+            rating: g.rating,
+            hours: g.hours,
+            colorIdx: g.colorIdx,
+            notes: g.notes,
+            tags: g.tags && g.tags.length ? g.tags : undefined,
+            dateStart: g.dateStart,
+            dateEnd: g.dateEnd,
+            coverUrl: g.coverUrl,
+            igdb: g.igdb,
+            createdAt: prev?.createdAt ?? g.createdAt ?? now,
+            updatedAt: now,
+            version: prev ? (prev.version ?? 1) + 1 : 1,
+          };
 
-        return jsonResponse({ game: rowToGame(inserted) }, 201);
+          if (existingIdx >= 0) {
+            doc.games[existingIdx] = record;
+          } else {
+            doc.games.unshift(record);
+          }
+          return { doc, result: record };
+        });
+
+        return jsonResponse({ game: saved }, 201);
       }
 
       return methodNotAllowed(["GET", "POST"]);
@@ -106,14 +88,10 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     // Item routes: /api/games/:id
     if (req.method === "GET") {
-      const [row] = await db.sql<GameRow>`
-        SELECT user_id, id, title, platform, status, rating, hours, color_idx, notes,
-               tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-        FROM games
-        WHERE user_id = ${user.id} AND id = ${gameId}
-      `;
-      if (!row) return errorResponse("Jogo não encontrado.", 404, "NOT_FOUND");
-      return jsonResponse({ game: rowToGame(row) });
+      const { doc } = await readUserDoc(user.id);
+      const found = doc.games.find((x) => x.id === gameId);
+      if (!found) return errorResponse("Jogo não encontrado.", 404, "NOT_FOUND");
+      return jsonResponse({ game: found });
     }
 
     if (req.method === "PUT" || req.method === "PATCH") {
@@ -130,29 +108,78 @@ export default async (req: Request, context: Context): Promise<Response> => {
         );
       }
 
-      const [existingRow] = await db.sql<GameRow>`
-        SELECT user_id, id, title, platform, status, rating, hours, color_idx, notes,
-               tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-        FROM games
-        WHERE user_id = ${user.id} AND id = ${gameId}
-      `;
-      if (!existingRow) {
+      const patch = parsed.data;
+      type UpdateOutcome =
+        | { kind: "ok"; game: Game }
+        | { kind: "not_found" }
+        | { kind: "conflict"; current: Game }
+        | { kind: "invalid_dates" };
+
+      const outcome = await updateUserDoc<UpdateOutcome>(user.id, (doc) => {
+        const idx = doc.games.findIndex((x) => x.id === gameId);
+        if (idx < 0) {
+          return { doc, result: { kind: "not_found" }, write: false };
+        }
+
+        const existing = doc.games[idx];
+        const currentVersion = existing.version ?? 1;
+        if (patch.version !== undefined && patch.version !== currentVersion) {
+          return {
+            doc,
+            result: { kind: "conflict", current: existing },
+            write: false,
+          };
+        }
+
+        const nextDateStart =
+          patch.dateStart !== undefined
+            ? patch.dateStart || undefined
+            : existing.dateStart;
+        const nextDateEnd =
+          patch.dateEnd !== undefined
+            ? patch.dateEnd || undefined
+            : existing.dateEnd;
+        if (nextDateStart && nextDateEnd && nextDateEnd < nextDateStart) {
+          return { doc, result: { kind: "invalid_dates" }, write: false };
+        }
+
+        const nextTags =
+          patch.tags !== undefined ? patch.tags : existing.tags ?? [];
+        const updated: Game = {
+          ...existing,
+          title: patch.title ?? existing.title,
+          platform: patch.platform ?? existing.platform,
+          status: patch.status ?? existing.status,
+          rating: patch.rating ?? existing.rating,
+          hours: patch.hours ?? existing.hours,
+          colorIdx: patch.colorIdx ?? existing.colorIdx,
+          notes: patch.notes ?? existing.notes,
+          tags: nextTags.length ? nextTags : undefined,
+          dateStart: nextDateStart,
+          dateEnd: nextDateEnd,
+          coverUrl:
+            patch.coverUrl !== undefined
+              ? patch.coverUrl || undefined
+              : existing.coverUrl,
+          igdb:
+            patch.igdb !== undefined
+              ? patch.igdb ?? undefined
+              : existing.igdb,
+          updatedAt: Date.now(),
+          version: currentVersion + 1,
+        };
+
+        doc.games[idx] = updated;
+        return { doc, result: { kind: "ok", game: updated } };
+      });
+
+      if (outcome.kind === "not_found") {
         return errorResponse("Jogo não encontrado.", 404, "NOT_FOUND");
       }
-
-      const existing = rowToGame(existingRow);
-      const patch = parsed.data;
-      const expectedVersion = patch.version;
-
-      if (expectedVersion !== undefined && expectedVersion !== existing.version) {
-        return conflictResponse(existing);
+      if (outcome.kind === "conflict") {
+        return conflictResponse(outcome.current);
       }
-
-      const nextDateStart =
-        patch.dateStart !== undefined ? patch.dateStart || null : existing.dateStart ?? null;
-      const nextDateEnd =
-        patch.dateEnd !== undefined ? patch.dateEnd || null : existing.dateEnd ?? null;
-      if (nextDateStart && nextDateEnd && nextDateEnd < nextDateStart) {
+      if (outcome.kind === "invalid_dates") {
         return errorResponse(
           "Data de fim não pode ser anterior à data de início.",
           400,
@@ -160,92 +187,18 @@ export default async (req: Request, context: Context): Promise<Response> => {
         );
       }
 
-      const nextTitle = patch.title ?? existing.title;
-      const nextPlatform = patch.platform ?? existing.platform;
-      const nextStatus = patch.status ?? existing.status;
-      const nextRating = patch.rating ?? existing.rating;
-      const nextHours = patch.hours ?? existing.hours;
-      const nextColorIdx = patch.colorIdx ?? existing.colorIdx;
-      const nextNotes = patch.notes ?? existing.notes;
-      const nextTagsJson = JSON.stringify(
-        patch.tags !== undefined ? patch.tags : existing.tags ?? [],
-      );
-      const nextCoverUrl =
-        patch.coverUrl !== undefined ? patch.coverUrl || null : existing.coverUrl ?? null;
-      const nextIgdbJson =
-        patch.igdb !== undefined
-          ? patch.igdb
-            ? JSON.stringify(patch.igdb)
-            : null
-          : existing.igdb
-            ? JSON.stringify(existing.igdb)
-            : null;
-      const now = Date.now();
-
-      const updatedRows =
-        expectedVersion !== undefined
-          ? await db.sql<GameRow>`
-              UPDATE games
-              SET title = ${nextTitle},
-                  platform = ${nextPlatform},
-                  status = ${nextStatus},
-                  rating = ${nextRating},
-                  hours = ${nextHours},
-                  color_idx = ${nextColorIdx},
-                  notes = ${nextNotes},
-                  tags = ${nextTagsJson}::jsonb,
-                  date_start = ${nextDateStart},
-                  date_end = ${nextDateEnd},
-                  cover_url = ${nextCoverUrl},
-                  igdb = ${nextIgdbJson}::jsonb,
-                  version = version + 1,
-                  updated_at = ${now}
-              WHERE user_id = ${user.id} AND id = ${gameId} AND version = ${expectedVersion}
-              RETURNING user_id, id, title, platform, status, rating, hours, color_idx, notes,
-                        tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-            `
-          : await db.sql<GameRow>`
-              UPDATE games
-              SET title = ${nextTitle},
-                  platform = ${nextPlatform},
-                  status = ${nextStatus},
-                  rating = ${nextRating},
-                  hours = ${nextHours},
-                  color_idx = ${nextColorIdx},
-                  notes = ${nextNotes},
-                  tags = ${nextTagsJson}::jsonb,
-                  date_start = ${nextDateStart},
-                  date_end = ${nextDateEnd},
-                  cover_url = ${nextCoverUrl},
-                  igdb = ${nextIgdbJson}::jsonb,
-                  version = version + 1,
-                  updated_at = ${now}
-              WHERE user_id = ${user.id} AND id = ${gameId}
-              RETURNING user_id, id, title, platform, status, rating, hours, color_idx, notes,
-                        tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-            `;
-
-      if (!updatedRows.length) {
-        const [latest] = await db.sql<GameRow>`
-          SELECT user_id, id, title, platform, status, rating, hours, color_idx, notes,
-                 tags, date_start, date_end, cover_url, igdb, version, created_at, updated_at
-          FROM games
-          WHERE user_id = ${user.id} AND id = ${gameId}
-        `;
-        if (!latest) return errorResponse("Jogo não encontrado.", 404, "NOT_FOUND");
-        return conflictResponse(rowToGame(latest));
-      }
-
-      return jsonResponse({ game: rowToGame(updatedRows[0]) });
+      return jsonResponse({ game: outcome.game });
     }
 
     if (req.method === "DELETE") {
-      const deleted = await db.sql<{ id: string }>`
-        DELETE FROM games
-        WHERE user_id = ${user.id} AND id = ${gameId}
-        RETURNING id
-      `;
-      if (!deleted.length) {
+      const deleted = await updateUserDoc(user.id, (doc) => {
+        const before = doc.games.length;
+        doc.games = doc.games.filter((g) => g.id !== gameId);
+        const removed = doc.games.length < before;
+        return { doc, result: removed, write: removed };
+      });
+
+      if (!deleted) {
         return errorResponse("Jogo não encontrado.", 404, "NOT_FOUND");
       }
       return jsonResponse({ ok: true, id: gameId });
@@ -253,11 +206,14 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     return methodNotAllowed(["GET", "PUT", "PATCH", "DELETE"]);
   } catch (err) {
+    if (err instanceof StoreConcurrencyError) {
+      return errorResponse(err.message, 409, "CONCURRENCY_RETRY_EXHAUSTED");
+    }
     console.error("[api/games] Error:", err);
     return errorResponse(
-      "Erro ao salvar jogo no banco de dados.",
+      "Erro ao salvar jogo no armazenamento.",
       500,
-      "DB_ERROR",
+      "STORAGE_ERROR",
       extractErrorMessage(err),
     );
   }

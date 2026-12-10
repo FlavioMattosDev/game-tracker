@@ -7,14 +7,12 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "db:migrate": "node -e \"import('@netlify/database-dev').then(async ({ NetlifyDB }) => { const db = new NetlifyDB({ directory: '.netlify/db' }); await db.start(); try { const applied = await db.applyMigrations('netlify/database/migrations'); console.log('Applied migrations:', applied); } finally { await db.stop(); } })\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
     "@netlify/blobs": "^11.1.13",
-    "@netlify/database": "^2.0.4",
     "@netlify/functions": "^7.0.0",
     "@netlify/identity": "^2.0.1",
     "chart.js": "^4.6.3",
