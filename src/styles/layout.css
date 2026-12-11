@@ -36,17 +36,25 @@
   .logo {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     font-family: var(--font-display);
     font-weight: 800;
     font-size: 1.125rem;
+    line-height: 1;
     color: var(--green);
     letter-spacing: -0.03em;
     white-space: nowrap;
     flex-shrink: 0;
   }
 
-  .logo span {
+  .logo-wordmark {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    text-box: trim-both cap alphabetic;
+  }
+
+  .logo-wordmark span {
     color: var(--text);
   }
 
@@ -154,62 +162,25 @@
     flex-shrink: 0;
   }
 
-  /* Sync pill */
-  .sync-pill {
+  .btn-icon-slot,
+  .page-tab-icon {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    min-block-size: 34px;
-    padding-inline: 10px;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--border);
-    background: var(--subtle-bg);
-    font-size: 0.75rem;
-    font-weight: 600;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    transition:
-      border-color 0.2s,
-      background-color 0.2s,
-      color 0.2s;
-  }
-
-  .sync-pill[data-status="synced"] {
-    border-color: var(--green-border);
-    color: var(--green);
-    background: var(--green-soft);
-  }
-
-  .sync-pill[data-status="saving"] {
-    border-color: var(--blue-border);
-    color: var(--blue);
-    background: var(--blue-soft);
-  }
-
-  .sync-pill[data-status="local"] {
-    border-color: var(--yellow-border);
-    color: var(--yellow);
-    background: var(--yellow-soft);
-  }
-
-  .sync-pill[data-status="error"] {
-    border-color: var(--red-border);
-    color: var(--red);
-    background: var(--red-soft);
-  }
-
-  .sync-pill:hover {
-    border-color: var(--border2);
+    justify-content: center;
+    line-height: 0;
+    flex-shrink: 0;
   }
 
   .topbar-icon-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    min-inline-size: 36px;
-    min-block-size: 36px;
-    padding-inline: 10px;
+    gap: 7px;
+    block-size: 38px;
+    min-inline-size: 38px;
+    min-block-size: 38px;
+    padding-block: 0;
+    padding-inline: 12px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border);
     background: var(--subtle-bg);
@@ -217,11 +188,24 @@
     font-family: var(--font-display);
     font-weight: 700;
     font-size: 0.78rem;
+    line-height: 1;
     white-space: nowrap;
     transition:
       border-color 0.2s,
       color 0.2s,
       background-color 0.2s;
+  }
+
+  :where(.topbar-icon-btn > span:not(.btn-icon-slot)) {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    text-box: trim-both cap alphabetic;
+  }
+
+  .topbar-icon-btn.topbar-icon-only {
+    inline-size: 38px;
+    padding-inline: 0;
   }
 
   .topbar-icon-btn:hover {
@@ -236,26 +220,21 @@
     background: var(--green-soft);
   }
 
-  .status-dot {
-    inline-size: 7px;
-    block-size: 7px;
-    border-radius: 50%;
-    background: currentColor;
-    flex-shrink: 0;
-  }
-
   #btn-add {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    min-block-size: 36px;
+    gap: 7px;
+    block-size: 38px;
+    min-block-size: 38px;
+    padding-block: 0;
     padding-inline: 14px;
     background: var(--green);
     color: var(--green-fg);
     font-family: var(--font-display);
     font-weight: 700;
     font-size: 0.78rem;
+    line-height: 1;
     letter-spacing: 0.04em;
     text-transform: uppercase;
     border-radius: var(--radius-sm);
@@ -263,6 +242,13 @@
     transition:
       opacity 0.18s,
       transform 0.15s;
+  }
+
+  :where(#btn-add > span:not(.btn-icon-slot)) {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    text-box: trim-both cap alphabetic;
   }
 
   #btn-add:hover {
@@ -303,17 +289,26 @@
     scroll-snap-align: start;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 7px;
     min-block-size: 44px;
-    padding: 10px 14px;
+    padding: 0 14px;
     font-family: var(--font-display);
     font-weight: 700;
     font-size: 0.78rem;
+    line-height: 1;
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--muted);
     white-space: nowrap;
     transition: color 0.18s;
+  }
+
+  :where(.page-tab > span:not(.page-tab-icon)) {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    text-box: trim-both cap alphabetic;
   }
 
   .page-tab:hover {
@@ -354,13 +349,13 @@
 
   /* Tablet / Small Desktop adjustments */
   @media (max-width: 900px) {
-    .sync-pill-label,
     .topbar-btn-label {
       display: none;
     }
 
     .topbar-icon-btn {
-      padding-inline: 8px;
+      inline-size: 38px;
+      padding-inline: 0;
     }
   }
 
@@ -398,15 +393,18 @@
     }
 
     #btn-add {
-      padding-inline: 10px;
-      min-inline-size: var(--target-min);
-      min-block-size: var(--target-min);
+      padding-inline: 0;
+      inline-size: max(38px, var(--target-min));
+      block-size: max(38px, var(--target-min));
+      min-inline-size: max(38px, var(--target-min));
+      min-block-size: max(38px, var(--target-min));
     }
 
-    .topbar-icon-btn,
-    .sync-pill {
-      min-inline-size: var(--target-min);
-      min-block-size: var(--target-min);
+    .topbar-icon-btn {
+      inline-size: max(38px, var(--target-min));
+      block-size: max(38px, var(--target-min));
+      min-inline-size: max(38px, var(--target-min));
+      min-block-size: max(38px, var(--target-min));
     }
 
     #main-content {

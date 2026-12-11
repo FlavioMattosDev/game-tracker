@@ -232,6 +232,7 @@ export async function searchGames(
 export interface ReleasesFetchResult {
   releases: IgdbReleaseItem[];
   configured: boolean;
+  requiresAuth?: boolean;
   error?: string;
 }
 
@@ -258,6 +259,14 @@ export async function fetchReleases(
       signal,
     });
 
+    if (res.status === 401) {
+      return {
+        releases: [],
+        configured: true,
+        requiresAuth: true,
+        error: "Faça login para ver o calendário de lançamentos.",
+      };
+    }
     if (res.status === 503 || res.status === 404) {
       return { releases: [], configured: false };
     }

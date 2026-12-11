@@ -2,7 +2,6 @@ import { openConfirm } from "../components/confirmModal";
 import { closeDialog, ensureDialogMount, openDialog } from "../components/dialog";
 import { openDetailModal } from "../components/detailModal";
 import { openAddGameModal } from "../components/gameModal";
-import { openSettingsModal } from "../components/settingsModal";
 import { LIST_COLORS, STATUS } from "../config/constants";
 import { createAbortableController, searchGames } from "../services/igdb";
 import { store } from "../state/store";
@@ -544,7 +543,6 @@ function renderPickerResults(): void {
         </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn-primary btn-sm" data-picker-switch="library">Ir para Minha Biblioteca</button>
-          <button type="button" class="btn-ghost btn-sm" data-picker-open-igdb-cfg="true">Ver status IGDB</button>
         </div>
       </div>
     `;
@@ -742,12 +740,6 @@ function getPickerDialog(): HTMLDialogElement {
       pickerTab = "library";
       pickerSearchController.abort();
       updatePickerTabUi();
-      return;
-    }
-
-    if (target.closest("[data-picker-open-igdb-cfg]")) {
-      if (pickerDialog) closeDialog(pickerDialog);
-      openSettingsModal("igdb");
       return;
     }
 

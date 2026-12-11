@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { store } from "../src/state/store";
+import { parseHashRoute, store } from "../src/state/store";
 import type { Game, GameList } from "../src/types/models";
 
 const sampleGames: Game[] = [
@@ -182,5 +182,24 @@ describe("GameVault store", () => {
     expect(store.isGameInList("l1", "g1", 119133)).toBe(true);
     expect(store.isGameInList("l1", "g3")).toBe(false);
     expect(store.getListsForGame("g1", 119133)).toHaveLength(1);
+  });
+
+  it("parses #passport and navigates to passport route cleanly", () => {
+    expect(parseHashRoute("#passport")).toEqual({
+      route: "passport",
+      listId: null,
+    });
+    expect(parseHashRoute("#/passport")).toEqual({
+      route: "passport",
+      listId: null,
+    });
+    expect(parseHashRoute("#lists/abc")).toEqual({
+      route: "lists",
+      listId: "abc",
+    });
+
+    store.navigate("passport");
+    expect(store.getState().route).toBe("passport");
+    expect(store.getState().currentListId).toBeNull();
   });
 });

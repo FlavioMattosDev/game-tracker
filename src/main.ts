@@ -8,10 +8,10 @@ import { store, type AppState } from "./state/store";
 import type { PageRoute } from "./types/models";
 import { debounce, isTypingTarget } from "./utils/dom";
 import { icon, mountIconSprite, type IconName } from "./utils/icons";
-import { showToast } from "./utils/toast";
 import { initCalendarView, renderCalendarView } from "./views/calendar";
 import { initLibraryView, renderLibraryView } from "./views/library";
 import { initListsView, renderListsView } from "./views/lists";
+import { initPassportView, renderPassportView } from "./views/passport";
 import { initStatsView, renderStatsView } from "./views/stats";
 
 const PAGE_SECTIONS: Record<PageRoute, string> = {
@@ -19,6 +19,7 @@ const PAGE_SECTIONS: Record<PageRoute, string> = {
   lists: "lists-page",
   stats: "stats-page",
   calendar: "calendar-page",
+  passport: "passport-page",
 };
 
 function mountShellIcons(): void {
@@ -32,7 +33,7 @@ function mountShellIcons(): void {
   setIcon("logo-mark", "gamepad", 17);
   setIcon("search-icon", "search", 15);
   setIcon("search-clear", "close", 14);
-  setIcon("cfg-btn-icon", "settings", 16);
+  setIcon("cfg-btn-icon", "settings", 17);
   setIcon("btn-add-icon", "plus", 16);
 
   document
@@ -69,71 +70,6 @@ function updateSearchUi(state: AppState): void {
   if (kbd) kbd.hidden = hasText;
 }
 
-function updateSyncPill(state: AppState): void {
-  const pill = document.getElementById("sync-pill");
-  const iconEl = document.getElementById("sync-pill-icon");
-  const labelEl = document.getElementById("sync-pill-label");
-  if (!pill || !iconEl || !labelEl) return;
-
-  pill.dataset.status = state.syncStatus;
-
-  const config: Record<
-    AppState["syncStatus"],
-    { icon: IconName; label: string; title: string }
-  > = {
-    loading: {
-      icon: "refresh",
-      label: "Carregando…",
-      title: "Carregando dados da biblioteca…",
-    },
-    synced: {
-      icon: "cloud",
-      label: "Sincronizado",
-      title: state.lastSyncedAt
-        ? `Sincronizado na nuvem às ${new Date(state.lastSyncedAt).toLocaleTimeString("pt-BR")}. Clique para atualizar.`
-        : "Sincronizado na nuvem. Clique para atualizar.",
-    },
-    saving: {
-      icon: "refresh",
-      label: "Salvando…",
-      title: "Salvando alterações na nuvem…",
-    },
-    local: {
-      icon: "cloud-off",
-      label: "Modo Local",
-      title: "Salvando apenas neste navegador. Clique para ver opções de conta.",
-    },
-    error: {
-      icon: "alert",
-      label: "Erro de sync",
-      title: state.syncError
-        ? `Erro: ${state.syncError}. Clique para tentar novamente.`
-        : "Falha ao sincronizar. Clique para tentar novamente.",
-    },
-  };
-
-  const info = config[state.syncStatus];
-  iconEl.innerHTML =
-    state.syncStatus === "loading" || state.syncStatus === "saving"
-      ? '<progress class="gv-spinner" aria-hidden="true"></progress>'
-      : icon(info.icon, "", 14);
-  labelEl.textContent = info.label;
-  pill.title = info.title;
-  pill.setAttribute("aria-label", info.title);
-}
-
-function updateThemeButton(state: AppState): void {
-  const btn = document.getElementById("theme-btn");
-  const iconEl = document.getElementById("theme-btn-icon");
-  if (!btn || !iconEl) return;
-
-  const isDark = state.meta.theme === "dark";
-  iconEl.innerHTML = icon(isDark ? "sun" : "moon", "", 16);
-  const label = isDark ? "Alternar para tema claro" : "Alternar para tema escuro";
-  btn.setAttribute("aria-label", label);
-  btn.title = label;
-}
-
 function updateAuthButton(state: AppState): void {
   const btn = document.getElementById("auth-btn");
   const iconEl = document.getElementById("auth-btn-icon");
@@ -161,17 +97,10 @@ function updateAuthButton(state: AppState): void {
     btn.hidden = false;
   } else {
     labelEl.textContent = "Conta";
-    btn.setAttribute("aria-label", "Conta e sincronização");
-    btn.title = "Conta e modo de armazenamento";
+    btn.setAttribute("aria-label", "Conta e aparência");
+    btn.title = "Conta e preferências";
     btn.hidden = false;
   }
-}
-
-function updateSettingsIndicator(state: AppState): void {
-  const cfgBtn = document.getElementById("cfg-btn");
-  const dot = document.getElementById("igdb-status-dot");
-  if (dot) dot.hidden = !state.igdbConfigured;
-  if (cfgBtn) cfgBtn.classList.toggle("is-active", state.igdbConfigured);
 }
 
 let lastActiveRoute: PageRoute | null = null;
@@ -206,15 +135,13 @@ function updateNavigationAndViews(state: AppState): void {
     else if (state.route === "lists") renderListsView();
     else if (state.route === "stats") renderStatsView(true);
     else if (state.route === "calendar") renderCalendarView();
+    else if (state.route === "passport") renderPassportView(true);
   }
 }
 
 function syncShell(state: AppState): void {
   updateSearchUi(state);
-  updateSyncPill(state);
-  updateThemeButton(state);
   updateAuthButton(state);
-  updateSettingsIndicator(state);
   updateNavigationAndViews(state);
 }
 
@@ -261,30 +188,6 @@ function wireShellEvents(): void {
     clearBtn.hidden = true;
     if (kbd) kbd.hidden = false;
     store.setSearch("");
-  });
-
-  // Sync pill retry / settings
-  document.getElementById("sync-pill")?.addEventListener("click", async () => {
-    const { syncStatus, syncMode, authRequired, identityAvailable } = store.getState();
-    if (authRequired && identityAvailable) {
-      openAuthModal("login");
-      return;
-    }
-    if (syncStatus === "error" || (syncMode === "cloud" && syncStatus === "synced")) {
-      showToast("Atualizando dados da nuvem…", { tone: "info" });
-      await store.retrySync();
-      const after = store.getState();
-      if (after.syncStatus === "synced") {
-        showToast("Biblioteca sincronizada!", { tone: "success" });
-      }
-      return;
-    }
-    openSettingsModal("account");
-  });
-
-  // Theme toggle
-  document.getElementById("theme-btn")?.addEventListener("click", () => {
-    void store.toggleTheme();
   });
 
   // Auth / Account button
@@ -354,6 +257,7 @@ async function bootstrap(): Promise<void> {
   initListsView();
   initStatsView();
   initCalendarView();
+  initPassportView();
 
   store.subscribe((state) => {
     syncShell(state);
@@ -372,6 +276,7 @@ async function bootstrap(): Promise<void> {
   else if (state.route === "lists") renderListsView();
   else if (state.route === "stats") renderStatsView(true);
   else if (state.route === "calendar") renderCalendarView();
+  else if (state.route === "passport") renderPassportView(true);
 
   // Handle Netlify Identity invite / recovery / auth-required flows
   if (state.pendingInviteToken) {

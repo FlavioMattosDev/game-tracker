@@ -9,7 +9,7 @@
     <meta name="color-scheme" content="dark light" />
     <meta
       name="description"
-      content="GameVault — Organize sua biblioteca de jogos, listas personalizadas, estatísticas e lançamentos."
+      content="GameVault — Organize sua biblioteca de jogos, listas personalizadas, estatísticas, lançamentos e Gaming Passport."
     />
     <title>Biblioteca — GameVault</title>
     <link
@@ -40,7 +40,7 @@
           aria-label="GameVault — Ir para Biblioteca"
         >
           <span class="logo-mark" id="logo-mark" aria-hidden="true"></span>
-          GAME<span>VAULT</span>
+          <span class="logo-wordmark">GAME<span>VAULT</span></span>
         </a>
 
         <search id="search-wrap" aria-label="Buscar na página atual">
@@ -69,52 +69,26 @@
         <div class="topbar-right">
           <button
             type="button"
-            id="sync-pill"
-            class="sync-pill"
-            data-status="loading"
-            aria-label="Status da sincronização"
-          >
-            <span id="sync-pill-icon" aria-hidden="true"></span>
-            <span class="sync-pill-label" id="sync-pill-label">Carregando…</span>
-          </button>
-
-          <button
-            type="button"
-            id="theme-btn"
-            class="topbar-icon-btn"
-            aria-label="Alternar para tema claro"
-          >
-            <span id="theme-btn-icon" aria-hidden="true"></span>
-          </button>
-
-          <button
-            type="button"
             id="auth-btn"
-            class="topbar-icon-btn"
+            class="topbar-icon-btn auth-btn"
             aria-label="Entrar na conta"
           >
-            <span id="auth-btn-icon" aria-hidden="true"></span>
+            <span class="btn-icon-slot" id="auth-btn-icon" aria-hidden="true"></span>
             <span class="topbar-btn-label" id="auth-btn-label">Entrar</span>
           </button>
 
           <button
             type="button"
             id="cfg-btn"
-            class="topbar-icon-btn"
+            class="topbar-icon-btn topbar-icon-only"
             aria-label="Configurações"
+            title="Configurações"
           >
-            <span
-              id="igdb-status-dot"
-              class="status-dot"
-              hidden
-              aria-hidden="true"
-            ></span>
-            <span id="cfg-btn-icon" aria-hidden="true"></span>
-            <span class="topbar-btn-label">Configurações</span>
+            <span class="btn-icon-slot" id="cfg-btn-icon" aria-hidden="true"></span>
           </button>
 
           <button type="button" id="btn-add" aria-label="Adicionar jogo">
-            <span id="btn-add-icon" aria-hidden="true"></span>
+            <span class="btn-icon-slot" id="btn-add-icon" aria-hidden="true"></span>
             <span class="add-text">Novo Jogo</span>
           </button>
         </div>
@@ -143,6 +117,10 @@
         <button type="button" class="page-tab" data-page="calendar">
           <span class="page-tab-icon" data-icon="calendar" aria-hidden="true"></span>
           <span>Lançamentos</span>
+        </button>
+        <button type="button" class="page-tab" data-page="passport">
+          <span class="page-tab-icon" data-icon="award" aria-hidden="true"></span>
+          <span>Passport</span>
         </button>
       </div>
     </nav>
@@ -181,6 +159,13 @@
         id="calendar-page"
         class="page-view"
         aria-label="Calendário de lançamentos"
+        hidden
+      ></section>
+
+      <section
+        id="passport-page"
+        class="page-view"
+        aria-label="Gaming Passport"
         hidden
       ></section>
     </main>

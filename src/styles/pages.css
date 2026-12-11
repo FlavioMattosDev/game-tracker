@@ -2053,6 +2053,71 @@
     border-color: var(--green-border);
   }
 
+  /* ── DEDICATED PASSPORT PAGE ────────────────────────────── */
+  .passport-page-wrap {
+    max-inline-size: 760px;
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .passport-page-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .passport-stage {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: clamp(14px, 3vw, 28px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .passport-stage .passport-preview-shell {
+    inline-size: 100%;
+    background: radial-gradient(
+      ellipse at 50% 0%,
+      rgba(0, 255, 148, 0.08) 0%,
+      #090913 70%
+    );
+    border: 1px solid var(--border2);
+    padding: clamp(10px, 2.5vw, 22px);
+  }
+
+  .passport-toolbar {
+    inline-size: 100%;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .passport-name-form {
+    flex: 1 1 280px;
+    min-inline-size: 0;
+  }
+
+  .passport-toolbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
   /* ── RESPONSIVE BREAKPOINTS ─────────────────────────────── */
   @media (max-width: 960px) {
     .lib-stats-strip {

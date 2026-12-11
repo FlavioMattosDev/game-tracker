@@ -284,7 +284,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     if (payload.action === "releases") {
       const { year, month } = payload;
-      const cacheKey = `releases:${year}-${String(month + 1).padStart(2, "0")}`;
+      const cacheKey = `releases:v2:${year}-${String(month + 1).padStart(2, "0")}`;
       const cached = await cacheGet<IgdbReleaseItem[]>(cacheKey);
       if (cached) {
         return jsonResponse<IgdbResponse>({
@@ -300,7 +300,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
       const rdRaw = await queryIgdb<RawReleaseDate>(
         creds,
         "release_dates",
-        `fields date,game,platform.name; where date >= ${from} & date <= ${to}; sort date asc; limit 120;`,
+        `fields date,game,platform.name; where date >= ${from} & date <= ${to} & game.cover != null; sort date asc; limit 500;`,
       );
 
       const metaMap = new Map<number, { date: number; platforms: string[] }>();
@@ -318,7 +318,33 @@ export default async (req: Request, context: Context): Promise<Response> => {
         }
       }
 
-      const ids = [...metaMap.keys()].slice(0, 50);
+      // Group unique game IDs by UTC day of month and pick up to 120 round-robin across days
+      const byDay = new Map<number, number[]>();
+      for (const [gid, meta] of metaMap.entries()) {
+        const utcDay = new Date(meta.date * 1000).getUTCDate();
+        const list = byDay.get(utcDay);
+        if (list) list.push(gid);
+        else byDay.set(utcDay, [gid]);
+      }
+
+      const sortedDays = [...byDay.keys()].sort((a, b) => a - b);
+      const ids: number[] = [];
+      const MAX_RELEASES = 120;
+      let round = 0;
+      let addedInRound = true;
+      while (ids.length < MAX_RELEASES && addedInRound) {
+        addedInRound = false;
+        for (const day of sortedDays) {
+          const bucket = byDay.get(day)!;
+          if (round < bucket.length) {
+            ids.push(bucket[round]);
+            addedInRound = true;
+            if (ids.length >= MAX_RELEASES) break;
+          }
+        }
+        round++;
+      }
+
       if (!ids.length) {
         await cacheSet(cacheKey, [], RELEASES_TTL_MS);
         return jsonResponse<IgdbResponse>({
@@ -331,14 +357,15 @@ export default async (req: Request, context: Context): Promise<Response> => {
       const gRaw = await queryIgdb<RawIgdbGame>(
         creds,
         "games",
-        `fields name,cover.image_id,genres.name,involved_companies.developer,involved_companies.company.name,platforms.name,summary,rating; where id = (${ids.join(",")}); limit 50;`,
+        `fields name,cover.image_id,genres.name,involved_companies.developer,involved_companies.company.name,platforms.name,summary,rating; where id = (${ids.join(",")}); limit 150;`,
       );
 
       const byId = new Map(gRaw.map((g) => [g.id, g]));
       const releases: IgdbReleaseItem[] = [];
-      for (const [gid, meta] of metaMap.entries()) {
+      for (const gid of ids) {
+        const meta = metaMap.get(gid);
         const g = byId.get(gid);
-        if (!g) continue;
+        if (!meta || !g) continue;
         const rawPlatforms = (g.platforms ?? [])
           .map((p) => p.name)
           .filter((n): n is string => Boolean(n));

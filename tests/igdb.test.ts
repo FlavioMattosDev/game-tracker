@@ -110,6 +110,21 @@ describe("igdb service", () => {
     expect(status).toBe(false);
   });
 
+  it("handles 401 unauthorized on fetchReleases with requiresAuth flag", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const rel = await fetchReleases(2025, 6);
+    expect(rel.configured).toBe(true);
+    expect(rel.requiresAuth).toBe(true);
+    expect(rel.releases).toEqual([]);
+    expect(rel.error).toContain("Faça login");
+  });
+
   it("aborts superseded requests with createAbortableController", () => {
     const runner = createAbortableController();
     const s1 = runner.next();

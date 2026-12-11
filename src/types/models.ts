@@ -8,7 +8,7 @@ export type GameStatus =
 export type ThemeMode = "dark" | "light";
 export type ViewMode = "grid" | "list";
 export type SortOption = "recent" | "title" | "rating" | "hours";
-export type PageRoute = "library" | "lists" | "stats" | "calendar";
+export type PageRoute = "library" | "lists" | "stats" | "calendar" | "passport";
 export type SyncStatus = "synced" | "saving" | "local" | "error" | "loading";
 
 export interface IgdbGame {

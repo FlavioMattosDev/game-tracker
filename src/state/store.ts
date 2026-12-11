@@ -134,6 +134,7 @@ const PAGE_TITLES: Record<PageRoute, string> = {
   lists: "Listas — GameVault",
   stats: "Estatísticas — GameVault",
   calendar: "Lançamentos — GameVault",
+  passport: "Passport — GameVault",
 };
 
 function readInitialViewMode(): ViewMode {
@@ -160,11 +161,12 @@ function readInitialTheme(): ThemeMode {
   return "dark";
 }
 
-function parseHashRoute(hash: string): { route: PageRoute; listId: string | null } {
+export function parseHashRoute(hash: string): { route: PageRoute; listId: string | null } {
   const clean = hash.replace(/^#\/?/, "").trim();
   if (!clean || clean === "library") return { route: "library", listId: null };
   if (clean === "stats") return { route: "stats", listId: null };
   if (clean === "calendar") return { route: "calendar", listId: null };
+  if (clean === "passport") return { route: "passport", listId: null };
   if (clean === "lists") return { route: "lists", listId: null };
   if (clean.startsWith("lists/")) {
     const id = decodeURIComponent(clean.slice("lists/".length));

@@ -1,7 +1,7 @@
+import { openAuthModal } from "../components/authModal";
 import { closeDialog, ensureDialogMount, openDialog } from "../components/dialog";
 import { openDetailModal } from "../components/detailModal";
 import { openLightbox } from "../components/lightbox";
-import { openSettingsModal } from "../components/settingsModal";
 import {
   COLORS,
   DAY_NAMES,
@@ -26,9 +26,12 @@ let calMonth = new Date().getMonth();
 let calPlatFilter = "all";
 let calReleases: IgdbReleaseItem[] = [];
 let calConfigured = true;
+let calRequiresAuth = false;
 let calLoading = false;
 let calError: string | null = null;
 let loadedMonthKey: string | null = null;
+let lastObservedUserId: string | null = null;
+let lastObservedIgdbConfigured = false;
 
 const monthFetchController = createAbortableController();
 const screenshotsController = createAbortableController();
@@ -73,9 +76,11 @@ function groupReleasesByDay(
   const map = new Map<number, IgdbReleaseItem[]>();
   for (const r of releases) {
     if (!r.first_release_date) continue;
+    // IGDB release_dates timestamps are UTC midnight — always use UTC getters
+    // so negative timezones (e.g. UTC-3 Brazil) never shift day-1 to previous month.
     const d = new Date(r.first_release_date * 1000);
-    if (d.getFullYear() === year && d.getMonth() === month) {
-      const day = d.getDate();
+    if (d.getUTCFullYear() === year && d.getUTCMonth() === month) {
+      const day = d.getUTCDate();
       const arr = map.get(day) ?? [];
       arr.push(r);
       map.set(day, arr);
@@ -198,10 +203,11 @@ function renderMobileAgenda(byDay: Map<number, IgdbReleaseItem[]>): string {
       ${days
         .map((day) => {
           const rels = byDay.get(day) ?? [];
-          const label = new Date(calYear, calMonth, day).toLocaleDateString("pt-BR", {
+          const label = new Date(Date.UTC(calYear, calMonth, day)).toLocaleDateString("pt-BR", {
             weekday: "short",
             day: "numeric",
             month: "long",
+            timeZone: "UTC",
           });
           const formatted = label.charAt(0).toUpperCase() + label.slice(1);
           return `
@@ -246,18 +252,26 @@ function renderCalendarShell(): void {
         <p>Buscando lançamentos de ${esc(MONTH_NAMES[calMonth])} ${calYear}…</p>
       </div>
     `;
+  } else if (calRequiresAuth) {
+    bodyHtml = `
+      <div class="empty-state">
+        <div class="empty-state-icon" aria-hidden="true">${icon("user", "", 28)}</div>
+        <h2>Faça login para ver os lançamentos</h2>
+        <p>${esc(calError || "Entre na sua conta para carregar o calendário mensal de lançamentos da IGDB.")}</p>
+        <button type="button" class="btn-primary" data-cal-action="open-auth">
+          ${icon("user", "", 15)} Entrar na conta
+        </button>
+      </div>
+    `;
   } else if (!calConfigured) {
     bodyHtml = `
       <div class="empty-state">
         <div class="empty-state-icon" aria-hidden="true">${icon("link", "", 28)}</div>
         <h2>IGDB não configurado no servidor</h2>
         <p>
-          O calendário de lançamentos usa o proxy seguro <code>/api/igdb</code> com as variáveis
-          <code>TWITCH_CLIENT_ID</code> e <code>TWITCH_CLIENT_SECRET</code> no Netlify.
+          O calendário de lançamentos requer as variáveis de ambiente
+          <code>TWITCH_CLIENT_ID</code> e <code>TWITCH_CLIENT_SECRET</code> configuradas no servidor Netlify.
         </p>
-        <button type="button" class="btn-primary" data-cal-action="open-igdb-cfg">
-          ${icon("settings", "", 15)} Ver instruções de configuração
-        </button>
       </div>
     `;
   } else if (calError) {
@@ -336,6 +350,7 @@ async function loadMonthReleases(force = false): Promise<void> {
   if (!state.initialized && state.loading) {
     calLoading = true;
     calError = null;
+    calRequiresAuth = false;
     renderCalendarShell();
     return;
   }
@@ -344,15 +359,16 @@ async function loadMonthReleases(force = false): Promise<void> {
   if (!state.igdbConfigured) {
     monthFetchController.abort();
     calConfigured = false;
+    calRequiresAuth = false;
     calLoading = false;
     calReleases = [];
     calError = null;
-    loadedMonthKey = key;
+    loadedMonthKey = null;
     renderCalendarShell();
     return;
   }
 
-  if (!force && loadedMonthKey === key && !calError && !calLoading) {
+  if (!force && calConfigured && loadedMonthKey === key && !calError && !calLoading) {
     renderCalendarShell();
     return;
   }
@@ -360,6 +376,7 @@ async function loadMonthReleases(force = false): Promise<void> {
   const signal = monthFetchController.next();
   calLoading = true;
   calError = null;
+  calRequiresAuth = false;
   renderCalendarShell();
 
   try {
@@ -367,15 +384,18 @@ async function loadMonthReleases(force = false): Promise<void> {
     if (signal.aborted) return;
 
     calConfigured = res.configured;
+    calRequiresAuth = Boolean(res.requiresAuth);
     calReleases = res.releases;
     calError = res.error ?? null;
-    loadedMonthKey = res.error ? null : key;
+    loadedMonthKey =
+      !res.configured || res.requiresAuth || res.error ? null : key;
     calLoading = false;
     renderCalendarShell();
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") return;
     calLoading = false;
     calError = "Erro inesperado ao carregar lançamentos.";
+    loadedMonthKey = null;
     renderCalendarShell();
   }
 }
@@ -388,10 +408,11 @@ function renderDayDialogContent(day: number): void {
   const byDay = groupReleasesByDay(filtered, calYear, calMonth);
   const rels = byDay.get(day) ?? [];
 
-  const dateLabel = new Date(calYear, calMonth, day).toLocaleDateString("pt-BR", {
+  const dateLabel = new Date(Date.UTC(calYear, calMonth, day)).toLocaleDateString("pt-BR", {
     weekday: "long",
     day: "numeric",
     month: "long",
+    timeZone: "UTC",
   });
   const titleText = dateLabel.charAt(0).toUpperCase() + dateLabel.slice(1);
 
@@ -468,7 +489,7 @@ function renderReleaseDetailContent(r: IgdbReleaseItem): void {
   if (!gameDialog) return;
   const cover = safeUrl(r.cover_url);
   const year = r.first_release_date
-    ? new Date(r.first_release_date * 1000).getFullYear()
+    ? new Date(r.first_release_date * 1000).getUTCFullYear()
     : null;
   const libGame = findGameInLibrary(r.id);
 
@@ -478,7 +499,7 @@ function renderReleaseDetailContent(r: IgdbReleaseItem): void {
   if (r.first_release_date) {
     const exactDate = new Date(r.first_release_date * 1000).toLocaleDateString(
       "pt-BR",
-      { day: "2-digit", month: "long", year: "numeric" },
+      { day: "2-digit", month: "long", year: "numeric", timeZone: "UTC" },
     );
     infoChips.push(["Lançamento", exactDate]);
   }
@@ -593,7 +614,7 @@ async function addReleaseToWishlist(r: IgdbReleaseItem, btn: HTMLButtonElement):
       : r.platforms[0] ?? "";
 
   const year = r.first_release_date
-    ? new Date(r.first_release_date * 1000).getFullYear()
+    ? new Date(r.first_release_date * 1000).getUTCFullYear()
     : null;
 
   btn.disabled = true;
@@ -748,16 +769,18 @@ export function renderCalendarView(): void {
 
   if (!state.initialized && state.loading) {
     calLoading = true;
+    calRequiresAuth = false;
     renderCalendarShell();
     return;
   }
 
   if (!state.igdbConfigured) {
     calConfigured = false;
+    calRequiresAuth = false;
     calLoading = false;
     calReleases = [];
     calError = null;
-    loadedMonthKey = monthKey(calYear, calMonth);
+    loadedMonthKey = null;
     renderCalendarShell();
     return;
   }
@@ -811,8 +834,8 @@ export function initCalendarView(): void {
         void loadMonthReleases(true);
       } else if (action === "retry") {
         void loadMonthReleases(true);
-      } else if (action === "open-igdb-cfg") {
-        openSettingsModal("igdb");
+      } else if (action === "open-auth") {
+        openAuthModal("login");
       }
       return;
     }
@@ -840,8 +863,22 @@ export function initCalendarView(): void {
 
   store.subscribe(() => {
     const state = store.getState();
+    const userId = state.user?.id ?? null;
+    const authChanged = userId !== lastObservedUserId;
+    const igdbBecameReady = state.igdbConfigured && !lastObservedIgdbConfigured;
+    lastObservedUserId = userId;
+    lastObservedIgdbConfigured = state.igdbConfigured;
+
+    if (authChanged) {
+      loadedMonthKey = null;
+    }
+
     if (state.route === "calendar") {
-      renderCalendarView();
+      if ((igdbBecameReady || (authChanged && userId !== null)) && state.igdbConfigured) {
+        void loadMonthReleases(true);
+      } else {
+        renderCalendarView();
+      }
       if (dayDialog?.open && activeDayNumber !== null) {
         renderDayDialogContent(activeDayNumber);
       }

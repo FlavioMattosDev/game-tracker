@@ -3,17 +3,19 @@
   .btn-primary,
   .btn-ghost,
   .btn-danger,
+  .btn-danger-outline,
   .btn-subtle {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 7px;
     min-block-size: max(38px, var(--target-min));
-    padding: 8px 18px;
+    padding: 0 18px;
     border-radius: var(--radius-sm);
     font-family: var(--font-display);
     font-weight: 700;
     font-size: 0.8125rem;
+    line-height: 1;
     letter-spacing: 0.02em;
     white-space: nowrap;
     transition:
@@ -21,6 +23,13 @@
       border-color 0.18s,
       color 0.18s,
       opacity 0.18s;
+  }
+
+  :where(.btn-primary, .btn-ghost, .btn-danger, .btn-danger-outline, .btn-subtle) > span {
+    display: inline-flex;
+    align-items: center;
+    line-height: 1;
+    text-box: trim-both cap alphabetic;
   }
 
   .btn-primary {
@@ -1038,18 +1047,27 @@
     font-weight: 700;
   }
 
-  /* Accessible file picker label */
-  .backup-file-label {
+  /* Theme switcher pills inside Settings */
+  .theme-toggle-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .theme-choice-pill {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
     min-block-size: 44px;
-    padding: 10px 16px;
+    padding: 0 14px;
     border-radius: var(--radius-sm);
+    border: 1px solid var(--border-control);
+    background: var(--subtle-bg);
+    font-family: var(--font-display);
     font-size: 0.82rem;
     font-weight: 700;
-    border: 1.5px dashed var(--border-control);
+    line-height: 1;
     color: var(--text-secondary);
     cursor: pointer;
     transition:
@@ -1058,48 +1076,27 @@
       background-color 0.18s;
   }
 
-  .backup-file-label:hover {
-    border-color: var(--blue);
-    color: var(--blue);
-    background: var(--blue-soft);
-  }
-
-  .backup-file-label:has(:focus-visible) {
-    outline: 2px solid var(--accent-focus);
-    outline-offset: 2px;
-  }
-
-  .backup-file-label.has-file {
-    border-color: var(--green);
-    color: var(--green);
-    background: var(--green-soft);
-  }
-
-  .import-mode-group {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .radio-pill {
+  .theme-choice-pill > span {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    min-block-size: 36px;
-    padding: 6px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-control);
-    background: var(--subtle-bg);
-    font-size: 0.8rem;
-    font-weight: 600;
-    color: var(--text-secondary);
-    cursor: pointer;
+    line-height: 1;
+    text-box: trim-both cap alphabetic;
   }
 
-  .radio-pill:has(:checked) {
+  .theme-choice-pill:hover {
+    border-color: var(--border2);
+    color: var(--text);
+  }
+
+  .theme-choice-pill:has(:checked) {
     border-color: var(--green);
     color: var(--green);
     background: var(--green-soft);
+  }
+
+  .theme-choice-pill:has(:focus-visible) {
+    outline: 2px solid var(--accent-focus);
+    outline-offset: 2px;
   }
 
   /* ── MIGRATION BANNER ───────────────────────────────────── */
@@ -1720,8 +1717,7 @@
     .chart-card,
     .kpi-card,
     dialog.gv-dialog,
-    .gv-toast,
-    .sync-pill {
+    .gv-toast {
       border: 1px solid CanvasText;
     }
 
