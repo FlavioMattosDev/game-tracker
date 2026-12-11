@@ -1,7 +1,5 @@
 import {
-  COLORS,
   LIST_COLORS,
-  SEED_GAMES,
   STORAGE_KEYS,
 } from "../config/constants";
 import type {
@@ -92,6 +90,107 @@ const DEFAULT_META: UserMeta = {
   migratedFromLocalAt: null,
 };
 
+/**
+ * Deterministic IDs previously created by the removed v2 demo seed.
+ */
+const LEGACY_DEMO_GAME_IDS = new Set([
+  "seed-elden-ring",
+  "seed-baldurs-gate-3",
+  "seed-hollow-knight",
+  "seed-gow-ragnarok",
+  "seed-hades-2",
+  "seed-silksong",
+  "seed-cyberpunk-2077",
+  "seed-forspoken",
+]);
+
+/**
+ * Exact signatures from the original v1 monolith demo seed (which used random uids).
+ */
+const LEGACY_V1_DEMO_SIGNATURES = new Set([
+  "Elden Ring|PC|completed|5|87|Uma obra-prima absoluta.",
+  "Baldur's Gate 3|PC|playing|5|120|Classe Bardock é incrível.",
+  "Baldur's Gate 3|PC|playing|5|120|Classe Bardo é incrível.",
+  "Hollow Knight|Switch|completed|5|42|",
+  "God of War Ragnarök|PS5|completed|5|34|",
+  "Hades II|PC|playing|4|18|Early Access incrível.",
+  "Hollow Knight: Silksong||wishlist|0|0|QUANDO???",
+  "Cyberpunk 2077|PC|paused|4|25|Phantom Liberty depois.",
+  "Forspoken|PS5|dropped|2|5|Diálogos terríveis.",
+]);
+
+const LEGACY_DEMO_TAG_KEYS = new Set([
+  "soulslike",
+  "favorito",
+  "rpg",
+  "metroidvania",
+  "indie",
+  "roguelike",
+]);
+
+function isLegacyDemoGame(g: Game): boolean {
+  if (LEGACY_DEMO_GAME_IDS.has(g.id)) return true;
+  if (g.igdb) return false;
+  const sig = `${g.title}|${g.platform}|${g.status}|${g.rating}|${g.hours}|${g.notes}`;
+  return LEGACY_V1_DEMO_SIGNATURES.has(sig);
+}
+
+function stripLegacyDemoData(
+  games: Game[],
+  tags: string[],
+  lists: GameList[],
+): {
+  games: Game[];
+  tags: string[];
+  lists: GameList[];
+  removedCount: number;
+} {
+  const removedIds = new Set<string>();
+  const keptGames: Game[] = [];
+  for (const g of games) {
+    if (isLegacyDemoGame(g)) {
+      removedIds.add(g.id);
+    } else {
+      keptGames.push(g);
+    }
+  }
+
+  if (removedIds.size === 0) {
+    return { games, tags, lists, removedCount: 0 };
+  }
+
+  // Keep any tag still used by a real game or not part of the demo tag set
+  const usedRealTagKeys = new Set<string>();
+  for (const g of keptGames) {
+    for (const t of g.tags ?? []) {
+      const k = normalizeTag(t)?.key;
+      if (k) usedRealTagKeys.add(k);
+    }
+  }
+  const keptTags = tags.filter((t) => {
+    const k = normalizeTag(t)?.key;
+    if (!k) return false;
+    return usedRealTagKeys.has(k) || !LEGACY_DEMO_TAG_KEYS.has(k);
+  });
+
+  // Remove list entries referencing stripped demo game IDs
+  const keptLists = lists.map((l) => {
+    const filteredEntries = l.entries.filter(
+      (e) => !(e.source === "library" && e.gameId && removedIds.has(e.gameId)),
+    );
+    return filteredEntries.length === l.entries.length
+      ? l
+      : { ...l, entries: filteredEntries };
+  });
+
+  return {
+    games: keptGames,
+    tags: keptTags,
+    lists: keptLists,
+    removedCount: removedIds.size,
+  };
+}
+
 function hasLocalStorage(): boolean {
   try {
     return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
@@ -162,15 +261,16 @@ function loadLocalDataset(): {
   );
 
   if (cached && Array.isArray(cached.games)) {
-    const games = cached.games
+    const rawGames = cached.games
       .map((g, i) => sanitizeGame(g, i))
       .filter((g): g is Game => g !== null);
-    const tags = sanitizeTags(cached.tags);
-    const lists = Array.isArray(cached.lists)
+    const rawTags = sanitizeTags(cached.tags);
+    const rawLists = Array.isArray(cached.lists)
       ? cached.lists
           .map((l, i) => sanitizeList(l, i))
           .filter((l): l is GameList => l !== null)
       : [];
+    const cleaned = stripLegacyDemoData(rawGames, rawTags, rawLists);
     const meta: UserMeta = {
       ...DEFAULT_META,
       ...(cached.meta ?? {}),
@@ -178,10 +278,23 @@ function loadLocalDataset(): {
       theme: storedMeta?.theme ?? cached.meta?.theme ?? getInitialTheme(),
       seeded: true,
     };
-    return { games, tags, lists, meta };
+    if (cleaned.removedCount > 0) {
+      persistLocalDataset({
+        games: cleaned.games,
+        tags: cleaned.tags,
+        lists: cleaned.lists,
+        meta,
+      });
+    }
+    return {
+      games: cleaned.games,
+      tags: cleaned.tags,
+      lists: cleaned.lists,
+      meta,
+    };
   }
 
-  // Fallback to legacy v1 keys if present
+  // Fallback to legacy v1 keys if present (stripping untouched v1 demo games)
   const legacyGamesRaw = safeReadJson<unknown[] | null>(
     STORAGE_KEYS.LEGACY_GAMES,
     null,
@@ -201,47 +314,45 @@ function loadLocalDataset(): {
     (Array.isArray(legacyListsRaw) && legacyListsRaw.length > 0);
 
   if (hasLegacy) {
-    const games = (legacyGamesRaw ?? [])
+    const rawGames = (legacyGamesRaw ?? [])
       .map((g, i) => sanitizeGame(g, i))
       .filter((g): g is Game => g !== null);
-    const tags = sanitizeTags(legacyTagsRaw ?? []);
-    const lists = (legacyListsRaw ?? [])
+    const rawTags = sanitizeTags(legacyTagsRaw ?? []);
+    const rawLists = (legacyListsRaw ?? [])
       .map((l, i) => sanitizeList(l, i))
       .filter((l): l is GameList => l !== null);
+    const cleaned = stripLegacyDemoData(rawGames, rawTags, rawLists);
     const meta: UserMeta = {
       ...DEFAULT_META,
       ...(storedMeta ?? {}),
       theme: storedMeta?.theme ?? getInitialTheme(),
       seeded: true,
     };
-    persistLocalDataset({ games, tags, lists, meta });
-    return { games, tags, lists, meta };
+    const next = {
+      games: cleaned.games,
+      tags: cleaned.tags,
+      lists: cleaned.lists,
+      meta,
+    };
+    persistLocalDataset(next);
+    return next;
   }
 
-  const alreadySeeded = Boolean(storedMeta?.seeded);
   const meta: UserMeta = {
     ...DEFAULT_META,
-    theme: getInitialTheme(),
     ...(storedMeta ?? {}),
+    theme: storedMeta?.theme ?? getInitialTheme(),
     seeded: true,
   };
 
-  const games: Game[] = alreadySeeded
-    ? []
-    : SEED_GAMES.map((g, i) => ({
-        ...g,
-        tags: g.tags ? [...g.tags] : undefined,
-        colorIdx: g.colorIdx % COLORS.length,
-        version: 1,
-        createdAt: g.createdAt ?? Date.now() - i * 1000,
-      }));
-  const tags = alreadySeeded
-    ? []
-    : sanitizeTags(games.flatMap((g) => g.tags ?? []));
-  const lists: GameList[] = [];
-
-  persistLocalDataset({ games, tags, lists, meta });
-  return { games, tags, lists, meta };
+  const empty = {
+    games: [] as Game[],
+    tags: [] as string[],
+    lists: [] as GameList[],
+    meta,
+  };
+  persistLocalDataset(empty);
+  return empty;
 }
 
 function persistLocalDataset(data: {
@@ -357,36 +468,30 @@ class StorageAdapter {
       // Mark mode as cloud before checking legacy localStorage data
       this.syncState = { ...this.syncState, mode: "cloud" };
 
-      if (
-        snapshot.games.length === 0 &&
-        !snapshot.meta.seeded &&
-        !this.detectLegacyLocalData(snapshot.meta)
-      ) {
-        const seededGames: Game[] = SEED_GAMES.map((g, i) => ({
-          ...g,
-          tags: g.tags ? [...g.tags] : undefined,
-          colorIdx: g.colorIdx % COLORS.length,
-          version: 1,
-          createdAt: g.createdAt ?? Date.now() - i * 1000,
-        }));
-        const seededTags = sanitizeTags(
-          seededGames.flatMap((g) => g.tags ?? []),
-        );
+      // Automatically clean up previously auto-seeded demo games without touching user games
+      const cleaned = stripLegacyDemoData(
+        snapshot.games,
+        snapshot.tags,
+        snapshot.lists,
+      );
+      if (cleaned.removedCount > 0) {
+        snapshot.games = cleaned.games;
+        snapshot.tags = cleaned.tags;
+        snapshot.lists = cleaned.lists;
+        snapshot.meta = { ...snapshot.meta, seeded: true };
         try {
           await apiFetch<BackupImportResponse>("/api/backup/import", {
             method: "POST",
             body: JSON.stringify({
-              mode: "merge",
-              games: seededGames,
-              tags: seededTags,
-              lists: [],
+              mode: "replace",
+              games: snapshot.games,
+              tags: snapshot.tags,
+              lists: snapshot.lists,
+              meta: snapshot.meta,
             } satisfies BackupImportRequest),
           });
-          snapshot.games = seededGames;
-          snapshot.tags = sanitizeTags([...snapshot.tags, ...seededTags]);
-          snapshot.meta = { ...snapshot.meta, seeded: true };
         } catch {
-          // Proceed gracefully with empty cloud snapshot if transient error occurs
+          // Proceed gracefully with cleaned snapshot if transient error occurs
         }
       }
 
@@ -927,19 +1032,34 @@ class StorageAdapter {
       window.localStorage.getItem(STORAGE_KEYS.LEGACY_IGDB_CREDS),
     );
 
-    const games = rawGames
+    const rawSanitizedGames = rawGames
       .map((g, i) => sanitizeGame(g, i))
       .filter((g): g is Game => g !== null);
-    const tags = sanitizeTags(rawTags);
-    const lists = rawLists
+    const rawSanitizedTags = sanitizeTags(rawTags);
+    const rawSanitizedLists = rawLists
       .map((l, i) => sanitizeList(l, i))
       .filter((l): l is GameList => l !== null);
 
-    if (!games.length && !tags.length && !lists.length) {
+    const cleaned = stripLegacyDemoData(
+      rawSanitizedGames,
+      rawSanitizedTags,
+      rawSanitizedLists,
+    );
+
+    if (
+      !cleaned.games.length &&
+      !cleaned.tags.length &&
+      !cleaned.lists.length
+    ) {
       return null;
     }
 
-    return { games, tags, lists, hasLegacyIgdbCreds };
+    return {
+      games: cleaned.games,
+      tags: cleaned.tags,
+      lists: cleaned.lists,
+      hasLegacyIgdbCreds,
+    };
   }
 
   /**
