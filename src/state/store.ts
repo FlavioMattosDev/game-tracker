@@ -993,6 +993,10 @@ class GameVaultStore {
           : existing.igdb,
       playthroughs: nextPlaythroughs,
       noteImages: nextNoteImages,
+      bannerUrl:
+        effectivePatch.bannerUrl !== undefined
+          ? effectivePatch.bannerUrl || undefined
+          : existing.bannerUrl,
       updatedAt: Date.now(),
     };
 
@@ -1182,8 +1186,12 @@ class GameVaultStore {
     const nextImages = (existing.noteImages ?? []).filter(
       (img) => img.id !== imageId,
     );
+    const removed = (existing.noteImages ?? []).find((img) => img.id === imageId);
+    const bannerWasRemoved =
+      Boolean(removed) && Boolean(existing.bannerUrl) && existing.bannerUrl === removed!.url;
     await this.updateGame(gameId, {
       noteImages: nextImages.length ? nextImages : null,
+      ...(bannerWasRemoved ? { bannerUrl: null } : {}),
     });
 
     try {

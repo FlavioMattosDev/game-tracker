@@ -26,8 +26,8 @@ import {
 import { igdbRequestSchema, isSafeHttpUrl } from "../lib/validation.mts";
 
 const CACHE_STORE_NAME = "igdb-cache";
-const TOKEN_CACHE_KEY = "v5:twitch-oauth-token";
-const ARTWORK_SCHEMA_VERSION = 2;
+const TOKEN_CACHE_KEY = "v6:twitch-oauth-token";
+const ARTWORK_SCHEMA_VERSION = 3;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 const SEARCH_TTL_MS = 30 * 60 * 1000; // 30 min
 const DETAILS_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -363,7 +363,7 @@ interface RawIgdbArtwork {
   width?: number;
   height?: number;
   alpha_channel?: boolean;
-  artwork_type?: number | { id?: number; name?: string };
+  artwork_type?: number | { id?: number; name?: string; type?: string };
 }
 
 interface RawIgdbGame {
@@ -501,10 +501,31 @@ function extractImageIds(
   return out;
 }
 
+const BANNER_MIN_WIDTH = 600;
+const BANNER_MIN_RATIO = 1.3;
+const BANNER_MAX_RATIO = 2.25;
+const BANNER_REJECT_TYPE_IDS = new Set([5, 6, 7]);
+const BANNER_SCENIC_TYPE_IDS = new Set([1, 2, 3]);
+const BANNER_REJECT_NAME_RE = /logo|icon|cover/i;
+const BANNER_SCENIC_NAME_RE = /artwork|key art without|concept|banner/i;
+
+function readArtworkType(a: RawIgdbArtwork): { id?: number; name: string } {
+  const t = a.artwork_type;
+  if (typeof t === "number") return { id: t, name: "" };
+  if (t && typeof t === "object") {
+    return {
+      id: typeof t.id === "number" ? t.id : undefined,
+      name: (t.name ?? t.type ?? "").trim(),
+    };
+  }
+  return { name: "" };
+}
+
 /**
- * Filters out transparent logos/stickers (`alpha_channel === true`), IGDB logo type
- * (`artwork_type === 7`) and vertical artworks (`height > width`), then prioritizes
- * landscape (`width > height`) artworks sorted by highest resolution (`width * height` desc).
+ * Strict allowlist of banner-worthy artworks. Rejects transparent/alpha art, logos
+ * (artwork_type 5/6/7 or names containing logo/icon/cover), missing/small dimensions
+ * and anything outside the cinematic 1.30..2.25 aspect-ratio band (drops ultra-wide wordmarks).
+ * Ranks scenic types first, then closeness to 16:9 and resolution.
  */
 export function selectBannerArtworkIds(
   artworks: RawIgdbArtwork[] | undefined,
@@ -512,46 +533,51 @@ export function selectBannerArtworkIds(
 ): string[] {
   if (!artworks?.length) return [];
 
-  const eligible = artworks.filter((a) => {
-    const id = a?.image_id?.trim();
-    if (!id) return false;
-    if (a.alpha_channel === true) return false;
-    const typeId =
-      typeof a.artwork_type === "number"
-        ? a.artwork_type
-        : a.artwork_type && typeof a.artwork_type === "object"
-          ? a.artwork_type.id
-          : undefined;
-    if (typeId === 7) return false;
-    const hasDims =
-      typeof a.width === "number" &&
-      a.width > 0 &&
-      typeof a.height === "number" &&
-      a.height > 0;
-    if (hasDims && a.height! > a.width!) return false;
-    return true;
-  });
+  interface Candidate {
+    id: string;
+    tier: 1 | 2;
+    ratioDelta: number;
+    area: number;
+  }
+  const candidates: Candidate[] = [];
 
-  eligible.sort((a, b) => {
-    const aLandscape =
-      typeof a.width === "number" && typeof a.height === "number" && a.width > a.height
-        ? 1
-        : 0;
-    const bLandscape =
-      typeof b.width === "number" && typeof b.height === "number" && b.width > b.height
-        ? 1
-        : 0;
-    if (bLandscape !== aLandscape) return bLandscape - aLandscape;
-    const aArea = (a.width ?? 0) * (a.height ?? 0);
-    const bArea = (b.width ?? 0) * (b.height ?? 0);
-    return bArea - aArea;
-  });
+  for (const a of artworks) {
+    const id = a?.image_id?.trim();
+    if (!id) continue;
+    if (a.alpha_channel === true) continue;
+
+    const { id: typeId, name } = readArtworkType(a);
+    if (typeId !== undefined && BANNER_REJECT_TYPE_IDS.has(typeId)) continue;
+    if (name && BANNER_REJECT_NAME_RE.test(name)) continue;
+
+    const w = a.width;
+    const h = a.height;
+    if (typeof w !== "number" || typeof h !== "number" || !(w > 0) || !(h > 0)) continue;
+    if (w < BANNER_MIN_WIDTH) continue;
+    const ratio = w / h;
+    if (ratio < BANNER_MIN_RATIO || ratio > BANNER_MAX_RATIO) continue;
+
+    const scenic =
+      (typeId !== undefined && BANNER_SCENIC_TYPE_IDS.has(typeId)) ||
+      (name !== "" && BANNER_SCENIC_NAME_RE.test(name));
+
+    candidates.push({
+      id,
+      tier: scenic ? 1 : 2,
+      ratioDelta: Math.abs(ratio - 1.778),
+      area: w * h,
+    });
+  }
+
+  candidates.sort(
+    (a, b) =>
+      a.tier - b.tier || a.ratioDelta - b.ratioDelta || b.area - a.area,
+  );
 
   const out: string[] = [];
-  for (const a of eligible) {
-    const id = a.image_id!.trim();
-    if (!out.includes(id)) {
-      out.push(id);
+  for (const c of candidates) {
+    if (!out.includes(c.id)) {
+      out.push(c.id);
       if (out.length >= max) break;
     }
   }
@@ -779,7 +805,8 @@ const RICH_GAME_FIELDS = [
   "artworks.width",
   "artworks.height",
   "artworks.alpha_channel",
-  "artworks.artwork_type",
+  "artworks.artwork_type.id",
+  "artworks.artwork_type.name",
   "screenshots.image_id",
   "summary",
   "genres.name",
@@ -943,7 +970,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
         return respondIgdb(req, { action: "search", results: [] });
       }
 
-      const cacheKey = `v5:search:${payload.limit}:${cleanQuery.toLowerCase()}`;
+      const cacheKey = `v6:search:${payload.limit}:${cleanQuery.toLowerCase()}`;
       const cached = await cacheGet<IgdbGame[]>(cacheKey);
       if (cached) {
         return respondIgdb(
@@ -970,7 +997,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     // 2. DETAILS — single /v4/multiquery for game + time_to_beats + release_dates
     if (payload.action === "details") {
-      const cacheKey = `v5:details:${payload.igdbId}`;
+      const cacheKey = `v6:details:${payload.igdbId}`;
       const cached = await cacheGet<IgdbGame>(cacheKey);
       if (cached) {
         return respondIgdb(
@@ -1055,7 +1082,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     if (payload.action === "releases") {
       const { year, month } = payload;
       const monthStr = String(month + 1).padStart(2, "0");
-      const cacheKey = `v5:releases:${year}-${monthStr}`;
+      const cacheKey = `v6:releases:${year}-${monthStr}`;
 
       const from = Math.floor(Date.UTC(year, month, 1, 0, 0, 0) / 1000);
       const to = Math.floor(Date.UTC(year, month + 1, 0, 23, 59, 59) / 1000);
@@ -1298,7 +1325,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     }
 
     // 5. SCREENSHOTS
-    const cacheKey = `v5:screenshots:${payload.igdbId}`;
+    const cacheKey = `v6:screenshots:${payload.igdbId}`;
     const cached = await cacheGet<string[]>(cacheKey);
     if (cached) {
       return respondIgdb(

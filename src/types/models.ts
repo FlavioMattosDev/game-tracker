@@ -160,6 +160,8 @@ export interface Game {
   playthroughs?: Playthrough[];
   /** Personal screenshots attached to the game's notes (stored in Netlify Blobs). */
   noteImages?: NoteImage[];
+  /** Optional user-chosen hero banner (https:// or /api/media?...). Automatic when absent. */
+  bannerUrl?: string;
   createdAt: number; // epoch ms
   updatedAt?: number; // epoch ms
   version?: number; // optimistic concurrency version (>=1)
@@ -185,6 +187,7 @@ export type GameUpdateInput = {
   igdb?: IgdbGame | null;
   playthroughs?: Playthrough[] | null;
   noteImages?: NoteImage[] | null;
+  bannerUrl?: string | null;
   version?: number;
 };
 

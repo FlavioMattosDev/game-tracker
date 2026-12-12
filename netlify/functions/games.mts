@@ -72,6 +72,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
               g.playthroughs && g.playthroughs.length ? g.playthroughs : undefined,
             noteImages:
               g.noteImages && g.noteImages.length ? g.noteImages : undefined,
+            bannerUrl: g.bannerUrl,
             createdAt: prev?.createdAt ?? g.createdAt ?? now,
             updatedAt: now,
             version: prev ? (prev.version ?? 1) + 1 : 1,
@@ -193,6 +194,10 @@ export default async (req: Request, context: Context): Promise<Response> => {
               : patch.igdb ?? undefined,
           playthroughs: nextPlaythroughs,
           noteImages: nextNoteImages,
+          bannerUrl:
+            patch.bannerUrl === undefined
+              ? existing.bannerUrl
+              : patch.bannerUrl || undefined,
           updatedAt: Date.now(),
           version: currentVersion + 1,
         };

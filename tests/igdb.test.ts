@@ -416,7 +416,7 @@ describe("netlify/functions/igdb.mts proxy handler", () => {
                 name: "Chrono Trigger",
                 game_type: { id: 0, type: "Main Game" },
                 cover: { image_id: "coct1" },
-                artworks: [{ image_id: "arct1" }],
+                artworks: [{ image_id: "arct1", width: 1920, height: 1080, artwork_type: { id: 1, name: "Artwork" } }],
                 screenshots: [{ image_id: "scct1" }],
                 platforms: [
                   { name: "Super Nintendo Entertainment System" },
@@ -471,29 +471,48 @@ describe("netlify/functions/igdb.mts proxy handler", () => {
     expect(body.game.platformReleases[0]).toMatchObject({ platform: "SNES", human: "Mar 11, 1995" });
   });
 
-  it("filters out alpha logos, artwork_type=7, and vertical artworks, prioritizing highest-res landscape + artworkSchemaVersion=2", async () => {
+  it("enforces strict banner artwork allowlist (rejects logos 5/6/7, White Logo, 4.4:1 wordmarks, alpha, small/missing dims, square/vertical) and ranks scenic 16:9 + artworkSchemaVersion=3", async () => {
     const { selectBannerArtworkIds } = await import("../netlify/functions/igdb.mts");
 
     const filtered = selectBannerArtworkIds([
       { image_id: "ar_logo_alpha", width: 1920, height: 1080, alpha_channel: true, artwork_type: 1 },
-      { image_id: "ar_logo_type7", width: 1920, height: 1080, alpha_channel: false, artwork_type: 7 },
-      { image_id: "ar_logo_type7_obj", width: 1920, height: 1080, artwork_type: { id: 7, name: "Game logo" } },
+      { image_id: "ar_white_logo_id5", width: 1920, height: 1080, alpha_channel: false, artwork_type: 5 },
+      { image_id: "ar_black_logo_id6", width: 1920, height: 1080, alpha_channel: false, artwork_type: 6 },
+      { image_id: "ar_colored_logo_id7", width: 1920, height: 1080, alpha_channel: false, artwork_type: 7 },
+      { image_id: "ar_white_logo_name", width: 1920, height: 1080, artwork_type: { id: 99, name: "White Logo" } },
+      { image_id: "ar_icon_name", width: 1920, height: 1080, artwork_type: { id: 99, name: "Game Icon" } },
+      { image_id: "ar_cover_name", width: 1920, height: 1080, artwork_type: { id: 99, name: "Box Cover" } },
+      { image_id: "ar_gow_wordmark_4_4", width: 2200, height: 500, alpha_channel: false, artwork_type: 2 },
+      { image_id: "ar_missing_dims", alpha_channel: false, artwork_type: 1 },
+      { image_id: "ar_too_small", width: 500, height: 281, alpha_channel: false, artwork_type: 1 },
       { image_id: "ar_vertical", width: 800, height: 1200, alpha_channel: false, artwork_type: 2 },
-      { image_id: "ar_small_hd", width: 1280, height: 720, alpha_channel: false, artwork_type: 2 },
       { image_id: "ar_square", width: 1000, height: 1000, alpha_channel: false, artwork_type: 2 },
-      { image_id: "ar_4k_banner", width: 3840, height: 2160, alpha_channel: false, artwork_type: 1 },
+      { image_id: "ar_tier2_keyart_logo", width: 1920, height: 1080, alpha_channel: false, artwork_type: 4 },
+      { image_id: "ar_tier1_4_3", width: 1600, height: 1200, alpha_channel: false, artwork_type: { id: 2, name: "Concept art" } },
+      { image_id: "ar_tier1_hd_16_9", width: 1280, height: 720, alpha_channel: false, artwork_type: 2 },
+      { image_id: "ar_tier1_4k_16_9", width: 3840, height: 2160, alpha_channel: false, artwork_type: { id: 1, name: "Artwork" } },
     ]);
 
-    expect(filtered).toEqual(["ar_4k_banner", "ar_small_hd", "ar_square"]);
+    expect(filtered).toEqual([
+      "ar_tier1_4k_16_9",
+      "ar_tier1_hd_16_9",
+      "ar_tier1_4_3",
+      "ar_tier2_keyart_logo",
+    ]);
 
     const norm = normalizeIgdbGame({
       id: 119133,
-      name: "Elden Ring",
+      name: "God of War",
       artworkImageIds: filtered,
-      artworkSchemaVersion: 2,
+      artworkSchemaVersion: 3,
     });
-    expect(norm?.artworkImageIds).toEqual(["ar_4k_banner", "ar_small_hd", "ar_square"]);
-    expect(norm?.artworkSchemaVersion).toBe(2);
+    expect(norm?.artworkImageIds).toEqual([
+      "ar_tier1_4k_16_9",
+      "ar_tier1_hd_16_9",
+      "ar_tier1_4_3",
+      "ar_tier2_keyart_logo",
+    ]);
+    expect(norm?.artworkSchemaVersion).toBe(3);
   });
 
   it("detects PNG, JPEG, and WebP magic bytes and rejects forged payloads in media handler", async () => {

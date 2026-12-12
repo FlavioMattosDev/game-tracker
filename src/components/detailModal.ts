@@ -44,12 +44,17 @@ let addingSimilarId: number | null = null;
 let activeTrailerIdx = 0;
 let uploadingNoteImagesCount = 0;
 let noteImageHydrateToken = 0;
+let heroResolveToken = 0;
+let bannerPickerOpen = false;
+let savingBanner = false;
 const resolvedNoteImageUrls = new Map<string, string>();
 let pasteListenerBound = false;
 
 interface HeroCandidate {
   url: string;
+  source: "custom" | "artwork" | "screenshot" | "cover";
   isCover?: boolean;
+  isMedia?: boolean;
 }
 
 const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{6,20}$/;
@@ -80,28 +85,76 @@ function getScreenshotIds(game: Game): string[] {
   return ids.slice(0, 10);
 }
 
+function isMediaPathUrl(url: string): boolean {
+  return url.startsWith("/api/media");
+}
+
 function buildHeroCandidates(
   game: Game,
   coverUrl: string | null,
 ): HeroCandidate[] {
   const seen = new Set<string>();
   const list: HeroCandidate[] = [];
-  const push = (url: string | null | undefined, isCover = false): void => {
+  const push = (
+    url: string | null | undefined,
+    source: HeroCandidate["source"],
+    isCover = false,
+    isMedia = false,
+  ): void => {
     if (!url || seen.has(url)) return;
     seen.add(url);
-    list.push({ url, isCover });
+    list.push({ url, source, isCover, isMedia });
   };
 
+  // 1. User-selected custom banner (supports https:// and private /api/media?...)
+  const customBanner = game.bannerUrl?.trim();
+  if (customBanner) {
+    if (isMediaPathUrl(customBanner)) {
+      push(customBanner, "custom", false, true);
+    } else {
+      const cleanCustom = safeUrl(customBanner);
+      if (cleanCustom) {
+        const matchesCover = Boolean(coverUrl && cleanCustom === coverUrl);
+        push(cleanCustom, "custom", matchesCover, false);
+      }
+    }
+  }
+
+  // 2. Filtered IGDB scenic artworks (720p)
   for (const artId of game.igdb?.artworkImageIds ?? []) {
-    if (artId) push(igdbService.igdbImageUrl(artId, "720p"), false);
+    if (artId) push(igdbService.igdbImageUrl(artId, "720p"), "artwork", false);
   }
+  // 3. IGDB gameplay screenshots (16:9, never logos)
   for (const ssId of getScreenshotIds(game)) {
-    if (ssId) push(igdbService.igdbImageUrl(ssId, "screenshot_big"), false);
+    if (ssId) {
+      push(igdbService.igdbImageUrl(ssId, "screenshot_big"), "screenshot", false);
+    }
   }
+  // 4. Cover with soft blur fallback
   if (coverUrl) {
-    push(coverUrl, true);
+    push(coverUrl, "cover", true);
   }
   return list;
+}
+
+function resolveHeroMediaImg(img: HTMLImageElement, rawUrl: string): void {
+  const token = ++heroResolveToken;
+  const cached = resolvedNoteImageUrls.get(rawUrl);
+  if (cached) {
+    img.src = cached;
+    return;
+  }
+  void mediaService
+    .resolveNoteImageUrl({ id: rawUrl, url: rawUrl, createdAt: "" })
+    .then((objectUrl) => {
+      resolvedNoteImageUrls.set(rawUrl, objectUrl);
+      if (token !== heroResolveToken || !img.isConnected) return;
+      img.src = objectUrl;
+    })
+    .catch(() => {
+      if (token !== heroResolveToken || !img.isConnected) return;
+      advanceHeroFallback(img);
+    });
 }
 
 function advanceHeroFallback(img: HTMLImageElement): void {
@@ -120,8 +173,171 @@ function advanceHeroFallback(img: HTMLImageElement): void {
   }
 
   img.dataset.heroFallbacks = JSON.stringify(remaining);
+  img.dataset.heroSource = next.source;
   img.classList.toggle("hero-bg-img--cover", Boolean(next.isCover));
-  img.src = next.url;
+  if (next.isMedia) {
+    img.dataset.heroMediaUrl = next.url;
+    resolveHeroMediaImg(img, next.url);
+  } else {
+    delete img.dataset.heroMediaUrl;
+    img.src = next.url;
+  }
+}
+
+function renderBannerPickerPanel(
+  game: Game,
+  coverUrl: string | null,
+  ssIds: string[],
+): string {
+  if (!bannerPickerOpen) return "";
+  const currentBanner = game.bannerUrl?.trim() || "";
+  const artworks = (game.igdb?.artworkImageIds ?? []).filter(Boolean).slice(0, 8);
+  const noteImages = game.noteImages ?? [];
+
+  return `
+    <section
+      class="banner-picker-panel"
+      id="detail-banner-picker"
+      aria-label="Escolher imagem de banner"
+    >
+      <div class="banner-picker-header">
+        <div>
+          <h3 class="banner-picker-title">${icon("image", "", 15)} Escolher banner do jogo</h3>
+          <p class="banner-picker-sub">Clique em qualquer imagem para definir o banner imediatamente.</p>
+        </div>
+        <button type="button" class="btn-ghost btn-sm" id="detail-banner-close">
+          ${icon("close", "", 13)} Fechar
+        </button>
+      </div>
+
+      <div class="banner-picker-groups">
+        <div class="banner-picker-grid">
+          <button
+            type="button"
+            class="banner-pick-card banner-pick-card--auto${!currentBanner ? " is-selected" : ""}"
+            data-banner-pick=""
+            aria-pressed="${!currentBanner}"
+            ${savingBanner ? "disabled" : ""}
+          >
+            <span class="banner-pick-auto-icon" aria-hidden="true">${icon("sparkles", "", 18)}</span>
+            <span class="banner-pick-label">Automático</span>
+            ${!currentBanner ? `<span class="banner-pick-check" aria-hidden="true">${icon("check", "", 11)}</span>` : ""}
+          </button>
+
+          ${
+            coverUrl
+              ? (() => {
+                  const isSel = currentBanner === coverUrl;
+                  return `<button
+                    type="button"
+                    class="banner-pick-card${isSel ? " is-selected" : ""}"
+                    data-banner-pick="${esc(coverUrl)}"
+                    aria-pressed="${isSel}"
+                    ${savingBanner ? "disabled" : ""}
+                  >
+                    <img class="banner-pick-thumb banner-pick-thumb--blur" src="${esc(coverUrl)}" alt="" loading="lazy" decoding="async" />
+                    <span class="banner-pick-label">Capa desfocada</span>
+                    ${isSel ? `<span class="banner-pick-check" aria-hidden="true">${icon("check", "", 11)}</span>` : ""}
+                  </button>`;
+                })()
+              : ""
+          }
+        </div>
+
+        ${
+          ssIds.length > 0
+            ? `<div class="banner-picker-group">
+                <div class="banner-picker-group-lbl">Screenshots IGDB (16:9)</div>
+                <div class="banner-picker-grid">
+                  ${ssIds
+                    .map((sid, idx) => {
+                      const fullUrl = igdbService.igdbImageUrl(sid, "screenshot_big");
+                      const thumbUrl = igdbService.igdbImageUrl(sid, "screenshot_med");
+                      const isSel = currentBanner === fullUrl;
+                      return `<button
+                        type="button"
+                        class="banner-pick-card${isSel ? " is-selected" : ""}"
+                        data-banner-pick="${esc(fullUrl)}"
+                        aria-pressed="${isSel}"
+                        aria-label="Usar screenshot ${idx + 1} como banner"
+                        ${savingBanner ? "disabled" : ""}
+                      >
+                        <img class="banner-pick-thumb" src="${esc(thumbUrl)}" alt="" loading="lazy" decoding="async" />
+                        <span class="banner-pick-label">Screenshot ${idx + 1}</span>
+                        ${isSel ? `<span class="banner-pick-check" aria-hidden="true">${icon("check", "", 11)}</span>` : ""}
+                      </button>`;
+                    })
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+
+        ${
+          artworks.length > 0
+            ? `<div class="banner-picker-group">
+                <div class="banner-picker-group-lbl">Artworks IGDB</div>
+                <div class="banner-picker-grid">
+                  ${artworks
+                    .map((aid, idx) => {
+                      const fullUrl = igdbService.igdbImageUrl(aid, "720p");
+                      const isSel = currentBanner === fullUrl;
+                      return `<button
+                        type="button"
+                        class="banner-pick-card${isSel ? " is-selected" : ""}"
+                        data-banner-pick="${esc(fullUrl)}"
+                        aria-pressed="${isSel}"
+                        aria-label="Usar artwork ${idx + 1} como banner"
+                        ${savingBanner ? "disabled" : ""}
+                      >
+                        <img class="banner-pick-thumb" src="${esc(fullUrl)}" alt="" loading="lazy" decoding="async" />
+                        <span class="banner-pick-label">Artwork ${idx + 1}</span>
+                        ${isSel ? `<span class="banner-pick-check" aria-hidden="true">${icon("check", "", 11)}</span>` : ""}
+                      </button>`;
+                    })
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+
+        ${
+          noteImages.length > 0
+            ? `<div class="banner-picker-group">
+                <div class="banner-picker-group-lbl">Meus Prints</div>
+                <div class="banner-picker-grid">
+                  ${noteImages
+                    .map((img, idx) => {
+                      const isSel = currentBanner === img.url;
+                      const cachedUrl = resolvedNoteImageUrls.get(img.id) ?? "";
+                      return `<button
+                        type="button"
+                        class="banner-pick-card${isSel ? " is-selected" : ""}"
+                        data-banner-pick="${esc(img.url)}"
+                        aria-pressed="${isSel}"
+                        aria-label="Usar meu print ${idx + 1} como banner"
+                        ${savingBanner ? "disabled" : ""}
+                      >
+                        <img
+                          class="banner-pick-thumb"
+                          data-banner-media-id="${esc(img.id)}"
+                          ${cachedUrl ? `src="${esc(cachedUrl)}"` : ""}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                        />
+                        <span class="banner-pick-label">Print ${idx + 1}</span>
+                        ${isSel ? `<span class="banner-pick-check" aria-hidden="true">${icon("check", "", 11)}</span>` : ""}
+                      </button>`;
+                    })
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
+      </div>
+    </section>
+  `;
 }
 
 function getSanitizedTrailerIds(game: Game): string[] {
@@ -348,6 +564,10 @@ function hydrateNoteImages(images: NoteImage[]): void {
         if (cardEl) {
           cardEl.classList.remove("is-loading", "is-error");
         }
+        const pickerImgEl = root.querySelector<HTMLImageElement>(
+          `img[data-banner-media-id="${CSS.escape(img.id)}"]`,
+        );
+        if (pickerImgEl) pickerImgEl.src = objectUrl;
       })
       .catch(() => {
         if (token !== noteImageHydrateToken || !root.open) return;
@@ -768,6 +988,8 @@ function captureFocusAndScroll(): { scrollTop: number; focusSelector: string | n
       focusSelector = `[data-pt-edit="${CSS.escape(active.dataset.ptEdit)}"]`;
     } else if (active.dataset.simWishlist) {
       focusSelector = `[data-sim-wishlist="${CSS.escape(active.dataset.simWishlist)}"]`;
+    } else if (active.dataset.bannerPick !== undefined) {
+      focusSelector = `[data-banner-pick="${CSS.escape(active.dataset.bannerPick)}"]`;
     }
   }
   return { scrollTop, focusSelector };
@@ -837,7 +1059,8 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
         firstHero
           ? `<img
               class="hero-bg-img${firstHero.isCover ? " hero-bg-img--cover" : ""}"
-              src="${esc(firstHero.url)}"
+              ${firstHero.isMedia ? `data-hero-media-url="${esc(firstHero.url)}"` : `src="${esc(firstHero.url)}"`}
+              data-hero-source="${esc(firstHero.source)}"
               alt=""
               aria-hidden="true"
               decoding="async"
@@ -866,12 +1089,26 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
           </div>
         </div>
       </div>
-      <button type="button" class="modal-close detail-close-abs" id="detail-close-btn" aria-label="Fechar detalhes">
-        ${icon("close", "", 17)}
-      </button>
+      <div class="detail-hero-actions">
+        <button
+          type="button"
+          class="detail-banner-btn${bannerPickerOpen ? " is-active" : ""}"
+          id="detail-banner-toggle"
+          aria-expanded="${bannerPickerOpen}"
+          aria-controls="detail-banner-picker"
+          title="Trocar banner do jogo"
+        >
+          ${icon("image", "", 14)}
+          <span>Trocar banner</span>
+        </button>
+        <button type="button" class="modal-close detail-close-abs" id="detail-close-btn" aria-label="Fechar detalhes">
+          ${icon("close", "", 17)}
+        </button>
+      </div>
     </div>
 
     <div class="modal-body">
+      ${renderBannerPickerPanel(game, cover, ssIds)}
       <!-- ZONA 1: MEUS DADOS -->
       <section class="detail-zone" aria-label="Meus dados pessoais">
         <div class="detail-zone-header">
@@ -1098,6 +1335,14 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
     restoreFocusAndScroll(saved);
   }
 
+  // Hydrate private /api/media hero banner when chosen by user
+  const heroMediaImg = dialogEl.querySelector<HTMLImageElement>(
+    "img.hero-bg-img[data-hero-media-url]",
+  );
+  if (heroMediaImg?.dataset.heroMediaUrl) {
+    resolveHeroMediaImg(heroMediaImg, heroMediaImg.dataset.heroMediaUrl);
+  }
+
   hydrateNoteImages(game.noteImages ?? []);
 }
 
@@ -1108,7 +1353,7 @@ async function autoEnrichGameIfNeeded(game: Game, force = false): Promise<void> 
     force ||
     !game.igdb?.syncedAt ||
     game.igdb?.timeToBeat === undefined ||
-    game.igdb?.artworkSchemaVersion !== 2;
+    game.igdb?.artworkSchemaVersion !== 3;
   if (!needsEnrich) return;
   if (!force && !store.getState().user) return;
 
@@ -1253,11 +1498,22 @@ function getDetailDialog(): HTMLDialogElement {
     (e) => {
       const target = e.target;
       if (
-        target instanceof HTMLImageElement &&
-        target.classList.contains("hero-bg-img") &&
-        (target.naturalWidth < 120 || target.naturalHeight < 60)
+        !(target instanceof HTMLImageElement) ||
+        !target.classList.contains("hero-bg-img")
       ) {
+        return;
+      }
+      if (target.naturalWidth < 120 || target.naturalHeight < 60) {
         advanceHeroFallback(target);
+        return;
+      }
+      // Client-side double safety net: reject ultra-wide logos (>2.30) or vertical art (<1.25)
+      // when using automatic IGDB artwork (never overrides user-chosen banner or cover fallback).
+      if (target.dataset.heroSource === "artwork") {
+        const ratio = target.naturalWidth / target.naturalHeight;
+        if (ratio > 2.3 || ratio < 1.25) {
+          advanceHeroFallback(target);
+        }
       }
     },
     true,
@@ -1269,6 +1525,61 @@ function getDetailDialog(): HTMLDialogElement {
 
     if (target.closest("#detail-close-btn")) {
       closeDialog(dialogEl);
+      return;
+    }
+
+    if (target.closest("#detail-banner-toggle")) {
+      bannerPickerOpen = !bannerPickerOpen;
+      const game = store.getState().games.find((g) => g.id === currentGameId);
+      if (game) {
+        renderDetailContent(game, true);
+        if (bannerPickerOpen) {
+          dialogEl
+            .querySelector<HTMLElement>("#detail-banner-picker")
+            ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        }
+      }
+      return;
+    }
+
+    if (target.closest("#detail-banner-close")) {
+      bannerPickerOpen = false;
+      const game = store.getState().games.find((g) => g.id === currentGameId);
+      if (game) renderDetailContent(game, true);
+      return;
+    }
+
+    const bannerPickBtn = target.closest<HTMLButtonElement>("[data-banner-pick]");
+    if (bannerPickBtn && bannerPickBtn.dataset.bannerPick !== undefined) {
+      if (savingBanner) return;
+      const nextUrl = bannerPickBtn.dataset.bannerPick.trim() || null;
+      const targetGameId = currentGameId;
+      savingBanner = true;
+      try {
+        const updated = await store.updateGame(targetGameId, {
+          bannerUrl: nextUrl,
+        });
+        if (currentGameId === targetGameId && dialogEl?.open) {
+          renderDetailContent(updated, true);
+        }
+        showToast(
+          nextUrl ? "Banner atualizado!" : "Banner restaurado para automático.",
+          { tone: "success" },
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Erro ao atualizar banner.",
+          { tone: "error" },
+        );
+      } finally {
+        savingBanner = false;
+        const latest = currentGameId
+          ? store.getState().games.find((g) => g.id === currentGameId)
+          : undefined;
+        if (latest && dialogEl?.open) {
+          renderDetailContent(latest, true);
+        }
+      }
       return;
     }
 
@@ -1440,6 +1751,8 @@ function getDetailDialog(): HTMLDialogElement {
         replayFormOpen = false;
         editingPlaythroughId = null;
         activeTrailerIdx = 0;
+        bannerPickerOpen = false;
+        savingBanner = false;
         renderDetailContent(targetGame, false);
         void autoEnrichGameIfNeeded(targetGame, false);
       }
@@ -1734,6 +2047,7 @@ function getDetailDialog(): HTMLDialogElement {
     cleanupTrailerIframes();
     enrichAbort.abort();
     noteImageHydrateToken += 1;
+    heroResolveToken += 1;
     currentGameId = null;
     replayFormOpen = false;
     editingPlaythroughId = null;
@@ -1741,6 +2055,8 @@ function getDetailDialog(): HTMLDialogElement {
     addingSimilarId = null;
     activeTrailerIdx = 0;
     uploadingNoteImagesCount = 0;
+    bannerPickerOpen = false;
+    savingBanner = false;
     resolvedNoteImageUrls.clear();
     if (dialogEl) {
       dialogEl.innerHTML = "";
@@ -1760,6 +2076,8 @@ export function openDetailModal(
   replayFormOpen = Boolean(opts?.openReplayForm);
   editingPlaythroughId = null;
   activeTrailerIdx = 0;
+  bannerPickerOpen = false;
+  savingBanner = false;
   const dlg = getDetailDialog();
   renderDetailContent(game, false);
   openDialog(dlg, replayFormOpen ? "#pt-platform" : "#detail-close-btn");

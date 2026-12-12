@@ -343,6 +343,14 @@ export const noteImageSchema: z.ZodType<NoteImage> = z.object({
     .default(() => new Date().toISOString()),
 });
 
+export const bannerUrlSchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine((v) => v === "" || isAllowedNoteImageUrl(v), {
+    message: "URL do banner deve ser /api/media?... ou https://",
+});
+
 export const gameCreateSchema = z
   .object({
     id: z.string().trim().min(1).max(100).optional(),
@@ -360,6 +368,7 @@ export const gameCreateSchema = z
     igdb: igdbGameSchema.nullable().optional().transform((v) => v ?? undefined),
     playthroughs: z.array(playthroughSchema).max(100).optional(),
     noteImages: z.array(noteImageSchema).max(12).optional(),
+    bannerUrl: bannerUrlSchema.optional().transform((v) => (v ? v : undefined)),
     createdAt: z.number().int().positive().optional(),
   })
   .refine(
@@ -394,6 +403,10 @@ export const gameUpdateSchema = z
     igdb: igdbGameSchema.nullable().optional(),
     playthroughs: z.array(playthroughSchema).max(100).nullable().optional(),
     noteImages: z.array(noteImageSchema).max(12).nullable().optional(),
+    bannerUrl: bannerUrlSchema
+      .nullable()
+      .optional()
+      .transform((v) => (v === undefined ? undefined : v ? v : null)),
     version: z.number().int().positive().optional(),
   })
   .refine(
@@ -760,6 +773,11 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
     if (validImgs.length) noteImages = validImgs;
   }
 
+  const bannerUrl =
+    typeof g.bannerUrl === "string" && isAllowedNoteImageUrl(g.bannerUrl.trim())
+      ? g.bannerUrl.trim()
+      : undefined;
+
   return {
     id,
     title,
@@ -776,6 +794,7 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
     igdb,
     playthroughs,
     noteImages,
+    bannerUrl,
     createdAt,
     updatedAt: now,
     version: 1,

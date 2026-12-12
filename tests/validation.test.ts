@@ -288,14 +288,49 @@ describe("backend netlify/lib/validation.mts", () => {
 
     const sanitized = sanitizeImportedGame({
       title: "Elden Ring",
+      bannerUrl: "/api/media?gameId=g1&id=ok1",
       noteImages: [
         { id: "ok1", url: "/api/media?gameId=g1&id=ok1", createdAt: "2026-04-01T00:00:00Z" },
         { id: "bad1", url: "javascript:evil()", createdAt: "2026-04-01T00:00:00Z" },
       ],
-      igdb: { id: 119133, name: "Elden Ring", artworkSchemaVersion: 2 },
+      igdb: { id: 119133, name: "Elden Ring", artworkSchemaVersion: 3 },
     });
     expect(sanitized?.noteImages).toHaveLength(1);
     expect(sanitized?.noteImages?.[0].id).toBe("ok1");
-    expect(sanitized?.igdb?.artworkSchemaVersion).toBe(2);
+    expect(sanitized?.bannerUrl).toBe("/api/media?gameId=g1&id=ok1");
+    expect(sanitized?.igdb?.artworkSchemaVersion).toBe(3);
+
+    expect(
+      gameCreateSchema.safeParse({
+        title: "God of War",
+        bannerUrl: "https://images.igdb.com/igdb/image/upload/t_720p/sc1.jpg",
+      }).success,
+    ).toBe(true);
+    expect(
+      gameCreateSchema.safeParse({
+        title: "God of War",
+        bannerUrl: "/api/media?gameId=g1&id=m1",
+      }).success,
+    ).toBe(true);
+    expect(
+      gameCreateSchema.safeParse({
+        title: "Bad Banner",
+        bannerUrl: "http://insecure.example/b.jpg",
+      }).success,
+    ).toBe(false);
+    expect(
+      gameCreateSchema.safeParse({
+        title: "Bad Banner XSS",
+        bannerUrl: "javascript:alert(1)",
+      }).success,
+    ).toBe(false);
+
+    const clearBannerNull = gameUpdateSchema.safeParse({ bannerUrl: null });
+    expect(clearBannerNull.success).toBe(true);
+    if (clearBannerNull.success) expect(clearBannerNull.data.bannerUrl).toBeNull();
+
+    const clearBannerEmpty = gameUpdateSchema.safeParse({ bannerUrl: "" });
+    expect(clearBannerEmpty.success).toBe(true);
+    if (clearBannerEmpty.success) expect(clearBannerEmpty.data.bannerUrl).toBeNull();
   });
 });

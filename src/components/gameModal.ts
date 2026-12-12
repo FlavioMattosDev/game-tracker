@@ -53,6 +53,14 @@ let bypassCloseGuard = false;
 let initialSnapshot = "";
 let gmUploadingNoteImages = 0;
 let gmNoteImageHydrateToken = 0;
+let gmPasteListenerBound = false;
+
+interface PendingNoteFile {
+  tempId: string;
+  file: File;
+  previewUrl: string;
+}
+let pendingNoteFiles: PendingNoteFile[] = [];
 const gmResolvedNoteImageUrls = new Map<string, string>();
 
 const acAbort = igdbService.createAbortableController();
@@ -630,6 +638,7 @@ function computeFormSnapshot(): string {
     notes: dialogEl.querySelector<HTMLTextAreaElement>("#gm-notes")?.value.trim() ?? "",
     tags: [...selectedTags].sort(),
     igdbId: selectedIgdb?.id ?? null,
+    pendingPrints: pendingNoteFiles.length,
   });
 }
 
@@ -751,8 +760,22 @@ function getGameDialog(): HTMLDialogElement {
           </div>
 
           <div class="form-field full">
+            <div class="gm-notes-section">
+              <label for="gm-notes">Notas pessoais &amp; Prints</label>
+              <textarea
+                id="gm-notes"
+                name="notes"
+                class="form-textarea"
+                maxlength="10000"
+                placeholder="Impressões, builds, progresso…"
+              ></textarea>
+              <div id="gm-note-images-field" hidden></div>
+            </div>
+          </div>
+
+          <div class="form-field full">
             <details class="form-collapsible" id="gm-details-section">
-              <summary>Datas, tags pessoais e notas</summary>
+              <summary>Datas e tags pessoais</summary>
               <div class="form-collapsible-body">
                 <fieldset class="form-fieldset full" id="gm-dates-field">
                   <legend class="form-legend">Período de jogo</legend>
@@ -786,19 +809,6 @@ function getGameDialog(): HTMLDialogElement {
                     </button>
                   </div>
                 </div>
-
-                <div class="form-field full">
-                  <label for="gm-notes">Notas pessoais</label>
-                  <textarea
-                    id="gm-notes"
-                    name="notes"
-                    class="form-textarea"
-                    maxlength="10000"
-                    placeholder="Impressões, builds, progresso…"
-                  ></textarea>
-                </div>
-
-                <div class="form-field full" id="gm-note-images-field" hidden></div>
               </div>
             </details>
           </div>
@@ -901,28 +911,37 @@ function hydrateGameModalNoteImages(images: NoteImage[]): void {
   }
 }
 
+function revokePendingNoteFiles(): void {
+  for (const item of pendingNoteFiles) {
+    try {
+      URL.revokeObjectURL(item.previewUrl);
+    } catch {
+      // ignore
+    }
+  }
+  pendingNoteFiles = [];
+}
+
 function renderGameModalNoteImages(): void {
   const host = dialogEl?.querySelector<HTMLElement>("#gm-note-images-field");
   if (!host) return;
-  if (!editId) {
-    host.hidden = true;
-    host.innerHTML = "";
-    return;
-  }
 
   const state = store.getState();
-  const game = state.games.find((g) => g.id === editId);
-  if (!game) {
+  const game = editId ? state.games.find((g) => g.id === editId) : undefined;
+  if (editId && !game) {
     host.hidden = true;
     host.innerHTML = "";
     return;
   }
 
   host.hidden = false;
-  const images = game.noteImages ?? [];
+  const images = game?.noteImages ?? [];
+  const pending = editId ? [] : pendingNoteFiles;
+  const totalCount = images.length + pending.length;
+  const gameTitle = game?.title ?? "novo jogo";
   const maxImages = mediaService.MAX_NOTE_IMAGES_PER_GAME;
   const isCloudAuth = Boolean(state.user && state.syncMode === "cloud");
-  const atLimit = images.length >= maxImages;
+  const atLimit = totalCount >= maxImages;
   const uploading = gmUploadingNoteImages > 0;
 
   host.innerHTML = `
@@ -930,8 +949,8 @@ function renderGameModalNoteImages(): void {
       <div class="note-images-header">
         <span class="note-images-title">
           ${icon("image", "", 14)}
-          <span>Prints anexados</span>
-          <span class="note-images-count tabular">${images.length}/${maxImages}</span>
+          <span>Prints pessoais</span>
+          <span class="note-images-count tabular">${totalCount}/${maxImages}</span>
         </span>
         ${
           isCloudAuth
@@ -967,8 +986,31 @@ function renderGameModalNoteImages(): void {
       }
 
       ${
-        images.length > 0
+        totalCount > 0
           ? `<div class="note-images-grid">
+              ${pending
+                .map(
+                  (item, idx) => `<div class="note-image-card" data-gm-pending-card="${esc(item.tempId)}">
+                    <button
+                      type="button"
+                      class="note-image-open"
+                      data-gm-pending-open="${idx}"
+                      aria-label="Ampliar print pendente ${idx + 1}"
+                    >
+                      <img class="note-image-thumb" src="${esc(item.previewUrl)}" alt="Print pendente ${idx + 1} (será enviado ao salvar)" decoding="async" />
+                    </button>
+                    <button
+                      type="button"
+                      class="note-image-del"
+                      data-gm-pending-del="${esc(item.tempId)}"
+                      aria-label="Remover print pendente ${idx + 1}"
+                      title="Remover print"
+                    >
+                      ${icon("close", "", 12)}
+                    </button>
+                  </div>`,
+                )
+                .join("")}
               ${images
                 .map((img, idx) => {
                   const cachedUrl = gmResolvedNoteImageUrls.get(img.id) ?? "";
@@ -985,7 +1027,7 @@ function renderGameModalNoteImages(): void {
                         class="note-image-thumb"
                         data-gm-note-img-id="${esc(img.id)}"
                         ${cachedUrl ? `src="${esc(cachedUrl)}"` : ""}
-                        alt="${esc(img.caption || `Print pessoal ${idx + 1} de ${game.title}`)}"
+                        alt="${esc(img.caption || `Print pessoal ${idx + 1} de ${gameTitle}`)}"
                         loading="lazy"
                         decoding="async"
                       />
@@ -1015,9 +1057,9 @@ function renderGameModalNoteImages(): void {
           : !atLimit
             ? `<p class="note-images-hint">
                 ${
-                  images.length === 0
-                    ? `Arraste imagens aqui ou clique em <strong>Adicionar print</strong> (salvo automaticamente na nuvem).`
-                    : `Arraste mais imagens aqui ou clique em <strong>Adicionar print</strong>.`
+                  totalCount === 0
+                    ? `Arraste imagens aqui, clique em <strong>Adicionar print</strong> ou cole com <kbd>Ctrl</kbd>+<kbd>V</kbd>${editId ? " (salvo automaticamente na nuvem)" : " (enviado ao salvar o jogo)"}.`
+                    : `Arraste mais imagens aqui ou cole com <kbd>Ctrl</kbd>+<kbd>V</kbd>.${editId ? "" : " Os prints são enviados ao salvar o jogo."}`
                 }
               </p>`
             : ""
@@ -1029,8 +1071,7 @@ function renderGameModalNoteImages(): void {
 }
 
 async function handleGameModalNoteImageFiles(files: File[]): Promise<void> {
-  if (!editId || !files.length) return;
-  const gameId = editId;
+  if (!files.length) return;
   const state = store.getState();
 
   if (state.syncMode !== "cloud" || !state.user) {
@@ -1050,6 +1091,37 @@ async function handleGameModalNoteImageFiles(files: File[]): Promise<void> {
     return;
   }
 
+  // Creation mode: queue locally; files are uploaded after the game is saved
+  if (!editId) {
+    const room = Math.max(
+      0,
+      mediaService.MAX_NOTE_IMAGES_PER_GAME - pendingNoteFiles.length,
+    );
+    if (room <= 0) {
+      showToast(
+        `Limite máximo de ${mediaService.MAX_NOTE_IMAGES_PER_GAME} prints por jogo atingido.`,
+        { tone: "warning" },
+      );
+      return;
+    }
+    for (const file of imageFiles.slice(0, room)) {
+      pendingNoteFiles.push({
+        tempId: `pending-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+      });
+    }
+    if (imageFiles.length > room) {
+      showToast(
+        `Apenas ${room} ${room === 1 ? "print pôde ser adicionado" : "prints puderam ser adicionados"} (limite de ${mediaService.MAX_NOTE_IMAGES_PER_GAME}).`,
+        { tone: "info" },
+      );
+    }
+    renderGameModalNoteImages();
+    return;
+  }
+
+  const gameId = editId;
   const currentGame = state.games.find((g) => g.id === gameId);
   if (!currentGame) return;
 
@@ -1121,6 +1193,7 @@ function bindGameDialogEvents(): void {
     gmNoteImageHydrateToken += 1;
     gmUploadingNoteImages = 0;
     gmResolvedNoteImageUrls.clear();
+    revokePendingNoteFiles();
   });
 
   // Title + IGDB Search-First autocomplete
@@ -1195,6 +1268,31 @@ function bindGameDialogEvents(): void {
       const id = existingBtn.dataset.gmOpenExisting;
       closeWithoutConfirm();
       openDetailModal(id);
+      return;
+    }
+
+    const gmPendingDelBtn = target.closest<HTMLButtonElement>("[data-gm-pending-del]");
+    if (gmPendingDelBtn?.dataset.gmPendingDel) {
+      const tempId = gmPendingDelBtn.dataset.gmPendingDel;
+      const item = pendingNoteFiles.find((p) => p.tempId === tempId);
+      if (item) {
+        try {
+          URL.revokeObjectURL(item.previewUrl);
+        } catch {
+          // ignore
+        }
+        pendingNoteFiles = pendingNoteFiles.filter((p) => p.tempId !== tempId);
+        renderGameModalNoteImages();
+      }
+      return;
+    }
+
+    const gmPendingOpenBtn = target.closest<HTMLButtonElement>("[data-gm-pending-open]");
+    if (gmPendingOpenBtn) {
+      openLightbox(
+        pendingNoteFiles.map((p) => p.previewUrl),
+        Number(gmPendingOpenBtn.dataset.gmPendingOpen || 0),
+      );
       return;
     }
 
@@ -1283,6 +1381,25 @@ function bindGameDialogEvents(): void {
     if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
     dz.classList.add("is-dragover");
   });
+
+  // Clipboard paste (Ctrl+V) while the game form is open
+  if (!gmPasteListenerBound) {
+    gmPasteListenerBound = true;
+    document.addEventListener("paste", (e: ClipboardEvent) => {
+      if (!dialogEl?.open) return;
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const imageFiles: File[] = [];
+      for (const item of items) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (!imageFiles.length) return;
+      e.preventDefault();
+      void handleGameModalNoteImageFiles(imageFiles);
+    });
+  }
 
   dialogEl.addEventListener("dragleave", (e) => {
     const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
@@ -1544,9 +1661,27 @@ function bindGameDialogEvents(): void {
             ...(cleanCover ? { coverUrl: cleanCover } : {}),
             ...(selectedIgdb ? { igdb: selectedIgdb } : {}),
           };
-          await store.addGame(payload);
+          const created = await store.addGame(payload);
+          const queued = [...pendingNoteFiles];
+          let failedUploads = 0;
+          if (queued.length) {
+            for (let i = 0; i < queued.length; i += 1) {
+              saveBtn.innerHTML = `<progress class="gv-spinner" aria-label="Enviando prints"></progress><span>Enviando prints (${i + 1}/${queued.length})…</span>`;
+              try {
+                await store.addNoteImage(created.id, queued[i].file);
+              } catch {
+                failedUploads += 1;
+              }
+            }
+          }
           closeWithoutConfirm();
           showToast(`"${title}" adicionado à biblioteca!`, { tone: "success" });
+          if (failedUploads > 0) {
+            showToast(
+              `${failedUploads} ${failedUploads === 1 ? "print não pôde ser enviado" : "prints não puderam ser enviados"}. O jogo foi salvo — adicione-os novamente em Editar.`,
+              { tone: "warning" },
+            );
+          }
         }
       } catch (err) {
         setFormBanner(
@@ -1564,6 +1699,8 @@ function bindGameDialogEvents(): void {
 
 function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
   const dlg = getGameDialog();
+  revokePendingNoteFiles();
+  gmUploadingNoteImages = 0;
   editId = game ? game.id : null;
   selectedRating = game ? game.rating || 0 : 0;
   selectedTags = game ? [...(game.tags ?? [])] : [];
@@ -1617,9 +1754,7 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
     game &&
       (game.dateStart ||
         game.dateEnd ||
-        (game.tags && game.tags.length > 0) ||
-        game.notes?.trim() ||
-        (game.noteImages && game.noteImages.length > 0)),
+        (game.tags && game.tags.length > 0)),
   );
   detailsSection.open = hasSecondaryContent;
   advSection.open = Boolean(game?.coverUrl);

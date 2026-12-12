@@ -37,6 +37,7 @@ import {
 } from "./backup";
 
 function isAllowedNoteImageUrl(raw: string): boolean {
+  if (!raw || raw.length > 2048) return false;
   if (raw.startsWith("/api/media?")) return true;
   try {
     const parsed = new URL(raw);
@@ -100,6 +101,10 @@ function sanitizeGame(raw: unknown, index = 0): Game | null {
     );
     if (noteImages?.length) {
       base.noteImages = noteImages;
+    }
+    const rawBanner = (raw as Record<string, unknown>).bannerUrl;
+    if (typeof rawBanner === "string" && isAllowedNoteImageUrl(rawBanner.trim())) {
+      base.bannerUrl = rawBanner.trim();
     }
   }
   return base;
@@ -558,6 +563,10 @@ function applyGamePatchLocally(existing: Game, patch: GameUpdateInput): Game {
       patch.noteImages !== undefined
         ? (patch.noteImages ?? [])
         : existing.noteImages,
+    bannerUrl:
+      patch.bannerUrl !== undefined
+        ? (patch.bannerUrl || undefined)
+        : existing.bannerUrl,
     id: existing.id,
     createdAt: existing.createdAt,
     updatedAt: Date.now(),
