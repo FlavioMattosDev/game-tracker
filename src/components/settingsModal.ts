@@ -1,24 +1,22 @@
-import * as authService from "../services/auth";
 import { store } from "../state/store";
 import { icon } from "../utils/icons";
 import { esc } from "../utils/sanitize";
 import { showToast } from "../utils/toast";
-import { openAuthModal } from "./authModal";
 import { closeDialog, ensureDialogMount, openDialog } from "./dialog";
 
-export type SettingsTab = "account" | "tags";
+export type SettingsTab = "appearance" | "tags";
 
 const TAB_LIST: Array<{
   id: SettingsTab;
   label: string;
   iconName: Parameters<typeof icon>[0];
 }> = [
-  { id: "account", label: "Conta & Aparência", iconName: "user" },
+  { id: "appearance", label: "Aparência", iconName: "sparkles" },
   { id: "tags", label: "Tags", iconName: "tag" },
 ];
 
 let dialogEl: HTMLDialogElement | null = null;
-let activeTab: SettingsTab = "account";
+let activeTab: SettingsTab = "appearance";
 
 function getSettingsDialog(): HTMLDialogElement {
   if (dialogEl) return dialogEl;
@@ -98,50 +96,19 @@ function updateTabSelection(nextTab: SettingsTab, focusTab = false): void {
 
 function renderActivePanel(): void {
   if (!dialogEl) return;
-  if (activeTab === "account") renderAccountPanel();
+  if (activeTab === "appearance") renderAppearancePanel();
   else renderTagsPanel();
 }
 
-function renderAccountPanel(): void {
-  const panel = dialogEl?.querySelector<HTMLElement>("#cfg-panel-account");
+function renderAppearancePanel(): void {
+  const panel = dialogEl?.querySelector<HTMLElement>("#cfg-panel-appearance");
   if (!panel) return;
   const st = store.getState();
 
   panel.innerHTML = `
     <div class="cfg-panel-inner">
       <div class="cfg-card">
-        <div class="cfg-card-title">${icon("user", "", 16)} Conta</div>
-        ${
-          st.user
-            ? `<p class="cfg-desc">
-                Conectado como <strong>${esc(st.user.fullName || st.user.email)}</strong>
-                ${st.user.email ? `(${esc(st.user.email)})` : ""}
-                ${st.user.isLocalDev ? ' <span class="igdb-badge">Dev Local</span>' : ""}
-              </p>
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                ${
-                  st.identityAvailable && !st.user.isLocalDev
-                    ? `<button type="button" class="btn-danger-outline btn-sm" id="cfg-logout-btn">${icon("logout", "", 14)} <span>Sair</span></button>`
-                    : ""
-                }
-              </div>`
-            : `<p class="cfg-desc">
-                ${
-                  st.identityAvailable
-                    ? "Entre na sua conta para salvar e acessar sua biblioteca em qualquer dispositivo."
-                    : "Você está usando o modo local. Quando publicado na Netlify com Identity ativo, o login aparecerá aqui."
-                }
-              </p>
-              ${
-                st.identityAvailable
-                  ? `<div><button type="button" class="btn-primary btn-sm" id="cfg-login-btn">${icon("user", "", 14)} <span>Entrar / Criar conta</span></button></div>`
-                  : ""
-              }`
-        }
-      </div>
-
-      <div class="cfg-card">
-        <div class="cfg-card-title">${icon("sparkles", "", 16)} Aparência</div>
+        <div class="cfg-card-title">${icon("sparkles", "", 16)} Tema da Interface</div>
         <p class="cfg-desc">Alterne entre o Modo Escuro clássico do GameVault e o Modo Claro.</p>
         <div class="theme-toggle-group" role="radiogroup" aria-label="Tema da interface">
           <label class="theme-choice-pill">
@@ -253,40 +220,18 @@ function bindSettingsEvents(): void {
 
   panelsHost?.addEventListener("click", async (e) => {
     const target = e.target as HTMLElement;
-
-    if (target.closest("#cfg-login-btn")) {
-      if (dialogEl) closeDialog(dialogEl);
-      openAuthModal("login");
-      return;
-    }
-
-    if (target.closest("#cfg-logout-btn")) {
-      try {
-        await authService.logout();
-        if (dialogEl) closeDialog(dialogEl);
-        showToast("Você saiu da sua conta.", { tone: "info" });
-        await store.refreshFromStorage();
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "Erro ao sair.", {
-          tone: "error",
-        });
-      }
-      return;
-    }
-
     const delTagBtn = target.closest<HTMLButtonElement>("[data-del-tag]");
-    if (delTagBtn) {
-      const tag = delTagBtn.dataset.delTag;
-      if (!tag) return;
-      try {
-        await store.deleteTag(tag);
-        renderTagsPanel();
-        showToast(`Tag "${tag}" removida.`, { tone: "info" });
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : "Erro ao remover tag.", {
-          tone: "error",
-        });
-      }
+    if (!delTagBtn) return;
+    const tag = delTagBtn.dataset.delTag;
+    if (!tag) return;
+    try {
+      await store.deleteTag(tag);
+      renderTagsPanel();
+      showToast(`Tag "${tag}" removida.`, { tone: "info" });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Erro ao remover tag.", {
+        tone: "error",
+      });
     }
   });
 
@@ -327,7 +272,7 @@ function bindSettingsEvents(): void {
   });
 }
 
-export function openSettingsModal(tab: SettingsTab = "account"): void {
+export function openSettingsModal(tab: SettingsTab = "appearance"): void {
   const dlg = getSettingsDialog();
   updateTabSelection(tab, false);
   openDialog(dlg, `#cfg-tab-${tab}`);

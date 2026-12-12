@@ -67,15 +67,45 @@
         </search>
 
         <div class="topbar-right">
-          <button
-            type="button"
-            id="auth-btn"
-            class="topbar-icon-btn auth-btn"
-            aria-label="Entrar na conta"
-          >
-            <span class="btn-icon-slot" id="auth-btn-icon" aria-hidden="true"></span>
-            <span class="topbar-btn-label" id="auth-btn-label">Entrar</span>
-          </button>
+          <div class="auth-menu-wrap" id="auth-menu-wrap">
+            <button
+              type="button"
+              id="auth-btn"
+              class="topbar-icon-btn auth-btn"
+              aria-label="Entrar na conta"
+              aria-expanded="false"
+              aria-controls="auth-menu"
+            >
+              <span class="btn-icon-slot" id="auth-btn-icon" aria-hidden="true"></span>
+              <span class="topbar-btn-label" id="auth-btn-label">Entrar</span>
+            </button>
+
+            <div
+              id="auth-menu"
+              class="auth-menu"
+              role="menu"
+              aria-label="Menu da conta"
+              hidden
+            >
+              <div class="auth-menu-header">
+                <div class="auth-menu-avatar" id="auth-menu-avatar" aria-hidden="true"></div>
+                <div class="auth-menu-identity">
+                  <div class="auth-menu-name" id="auth-menu-name"></div>
+                  <div class="auth-menu-email" id="auth-menu-email"></div>
+                </div>
+              </div>
+              <div class="auth-menu-divider" role="separator"></div>
+              <button
+                type="button"
+                id="auth-menu-logout"
+                class="auth-menu-item auth-menu-item--danger"
+                role="menuitem"
+              >
+                <span class="btn-icon-slot" id="auth-menu-logout-icon" aria-hidden="true"></span>
+                <span>Sair da conta</span>
+              </button>
+            </div>
+          </div>
 
           <button
             type="button"

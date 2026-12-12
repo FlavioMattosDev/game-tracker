@@ -4,10 +4,13 @@ import { openAuthModal } from "./components/authModal";
 import { openAddGameModal } from "./components/gameModal";
 import { initMigrationBanner } from "./components/migrationBanner";
 import { openSettingsModal } from "./components/settingsModal";
+import { logout } from "./services/auth";
 import { store, type AppState } from "./state/store";
 import type { PageRoute } from "./types/models";
 import { debounce, isTypingTarget } from "./utils/dom";
 import { icon, mountIconSprite, type IconName } from "./utils/icons";
+import { safeInitial } from "./utils/sanitize";
+import { showToast } from "./utils/toast";
 import { initCalendarView, renderCalendarView } from "./views/calendar";
 import { initLibraryView, renderLibraryView } from "./views/library";
 import { initListsView, renderListsView } from "./views/lists";
@@ -35,6 +38,7 @@ function mountShellIcons(): void {
   setIcon("search-clear", "close", 14);
   setIcon("cfg-btn-icon", "settings", 17);
   setIcon("btn-add-icon", "plus", 16);
+  setIcon("auth-menu-logout-icon", "logout", 15);
 
   document
     .querySelectorAll<HTMLElement>(".page-tab-icon[data-icon]")
@@ -70,37 +74,65 @@ function updateSearchUi(state: AppState): void {
   if (kbd) kbd.hidden = hasText;
 }
 
+function closeAuthMenu(restoreFocus = false): void {
+  const menu = document.getElementById("auth-menu");
+  const btn = document.getElementById("auth-btn");
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
+  if (restoreFocus && btn instanceof HTMLElement) {
+    btn.focus();
+  }
+}
+
+function toggleAuthMenu(): void {
+  const menu = document.getElementById("auth-menu");
+  const btn = document.getElementById("auth-btn");
+  if (!menu || !btn) return;
+  const nextOpen = menu.hidden;
+  menu.hidden = !nextOpen;
+  btn.setAttribute("aria-expanded", String(nextOpen));
+}
+
 function updateAuthButton(state: AppState): void {
   const btn = document.getElementById("auth-btn");
   const iconEl = document.getElementById("auth-btn-icon");
   const labelEl = document.getElementById("auth-btn-label");
+  const avatarEl = document.getElementById("auth-menu-avatar");
+  const nameEl = document.getElementById("auth-menu-name");
+  const emailEl = document.getElementById("auth-menu-email");
   if (!btn || !iconEl || !labelEl) return;
 
   iconEl.innerHTML = icon("user", "", 15);
 
   if (state.user) {
-    const rawName = state.user.fullName || state.user.email || "Conta";
+    const rawName = state.user.fullName?.trim() || state.user.email || "Conta";
     const shortName = rawName.length > 16 ? `${rawName.slice(0, 15)}…` : rawName;
     labelEl.textContent = shortName;
     btn.classList.add("is-active");
+    btn.setAttribute("aria-haspopup", "menu");
     btn.setAttribute("aria-label", `Conta: ${rawName}`);
-    btn.title = `Conectado como ${state.user.email || rawName}`;
+    btn.title = `Conta conectada: ${state.user.email || rawName}`;
     btn.hidden = false;
+
+    if (avatarEl) avatarEl.textContent = safeInitial(rawName);
+    if (nameEl) nameEl.textContent = rawName;
+    if (emailEl) {
+      emailEl.textContent =
+        state.user.email && state.user.email !== rawName ? state.user.email : "";
+    }
     return;
   }
 
+  closeAuthMenu();
   btn.classList.remove("is-active");
-  if (state.identityAvailable || state.authRequired) {
-    labelEl.textContent = "Entrar";
-    btn.setAttribute("aria-label", "Entrar na conta");
-    btn.title = "Entrar ou criar conta para sincronizar na nuvem";
-    btn.hidden = false;
-  } else {
-    labelEl.textContent = "Conta";
-    btn.setAttribute("aria-label", "Conta e aparência");
-    btn.title = "Conta e preferências";
-    btn.hidden = false;
-  }
+  btn.removeAttribute("aria-haspopup");
+  labelEl.textContent = "Entrar";
+  btn.setAttribute("aria-label", "Entrar na conta");
+  btn.title = "Entrar ou criar conta para sincronizar na nuvem";
+  btn.hidden = false;
+  if (avatarEl) avatarEl.textContent = "";
+  if (nameEl) nameEl.textContent = "";
+  if (emailEl) emailEl.textContent = "";
 }
 
 let lastActiveRoute: PageRoute | null = null;
@@ -190,24 +222,55 @@ function wireShellEvents(): void {
     store.setSearch("");
   });
 
-  // Auth / Account button
+  // Auth / Account button & dropdown menu
   document.getElementById("auth-btn")?.addEventListener("click", () => {
-    const { user, identityAvailable, authRequired } = store.getState();
+    const { user } = store.getState();
     if (user) {
-      openSettingsModal("account");
-    } else if (identityAvailable || authRequired) {
-      openAuthModal("login");
+      toggleAuthMenu();
     } else {
-      openSettingsModal("account");
+      closeAuthMenu();
+      openAuthModal("login");
+    }
+  });
+
+  document
+    .getElementById("auth-menu-logout")
+    ?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget as HTMLButtonElement;
+      btn.disabled = true;
+      try {
+        await logout();
+        closeAuthMenu();
+        await store.refreshFromStorage();
+        showToast("Você saiu da conta.", { tone: "info" });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Erro ao sair da conta.",
+          { tone: "error" },
+        );
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+  // Close account dropdown on outside click
+  document.addEventListener("pointerdown", (e) => {
+    const menu = document.getElementById("auth-menu");
+    const wrap = document.getElementById("auth-menu-wrap");
+    if (!menu || menu.hidden || !wrap) return;
+    if (e.target instanceof Node && !wrap.contains(e.target)) {
+      closeAuthMenu();
     }
   });
 
   // Settings & Add Game buttons
   document.getElementById("cfg-btn")?.addEventListener("click", () => {
-    openSettingsModal();
+    closeAuthMenu();
+    openSettingsModal("appearance");
   });
 
   document.getElementById("btn-add")?.addEventListener("click", () => {
+    closeAuthMenu();
     openAddGameModal();
   });
 
@@ -216,12 +279,20 @@ function wireShellEvents(): void {
     const tab = (e.target as HTMLElement).closest<HTMLButtonElement>(".page-tab");
     const page = tab?.dataset.page as PageRoute | undefined;
     if (page) {
+      closeAuthMenu();
       store.navigate(page);
     }
   });
 
-  // Global keyboard shortcuts ("/" search, "n" new game when not typing & no modal open)
+  // Global keyboard shortcuts ("Escape" closes account menu, "/" search, "n" new game)
   document.addEventListener("keydown", (e) => {
+    const authMenu = document.getElementById("auth-menu");
+    if (e.key === "Escape" && authMenu && !authMenu.hidden) {
+      e.preventDefault();
+      closeAuthMenu(true);
+      return;
+    }
+
     if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     if (isTypingTarget(e.target)) return;
     if (document.querySelector("dialog[open]")) return;

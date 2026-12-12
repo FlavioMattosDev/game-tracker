@@ -1717,6 +1717,7 @@
     .chart-card,
     .kpi-card,
     dialog.gv-dialog,
+    .auth-menu,
     .gv-toast {
       border: 1px solid CanvasText;
     }

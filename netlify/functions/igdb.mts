@@ -168,16 +168,11 @@ interface RawIgdbGame {
   summary?: string;
   genres?: Array<{ name?: string }>;
   rating?: number;
+  hypes?: number;
   first_release_date?: number;
   involved_companies?: Array<{ developer?: boolean; company?: { name?: string } }>;
   platforms?: Array<{ name?: string }>;
   screenshots?: Array<{ image_id?: string }>;
-}
-
-interface RawReleaseDate {
-  date?: number;
-  game?: number | { id?: number };
-  platform?: { name?: string };
 }
 
 function extractDeveloper(companies: RawIgdbGame["involved_companies"]): string | null {
@@ -284,7 +279,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     if (payload.action === "releases") {
       const { year, month } = payload;
-      const cacheKey = `releases:v2:${year}-${String(month + 1).padStart(2, "0")}`;
+      const cacheKey = `releases:v3:${year}-${String(month + 1).padStart(2, "0")}`;
       const cached = await cacheGet<IgdbReleaseItem[]>(cacheKey);
       if (cached) {
         return jsonResponse<IgdbResponse>({
@@ -297,98 +292,98 @@ export default async (req: Request, context: Context): Promise<Response> => {
       const from = Math.floor(Date.UTC(year, month, 1, 0, 0, 0) / 1000);
       const to = Math.floor(Date.UTC(year, month + 1, 0, 23, 59, 59) / 1000);
 
-      const rdRaw = await queryIgdb<RawReleaseDate>(
+      // Query /v4/games directly (1 row per unique main game, excluding DLCs/editions,
+      // sorted by hypes desc across ALL days of the month).
+      const gRaw = await queryIgdb<RawIgdbGame>(
         creds,
-        "release_dates",
-        `fields date,game,platform.name; where date >= ${from} & date <= ${to} & game.cover != null; sort date asc; limit 500;`,
+        "games",
+        `fields name,cover.image_id,genres.name,involved_companies.developer,involved_companies.company.name,platforms.name,summary,rating,hypes,first_release_date; where first_release_date >= ${from} & first_release_date <= ${to} & cover != null & parent_game = null & version_parent = null; sort hypes desc; limit 500;`,
       );
 
-      const metaMap = new Map<number, { date: number; platforms: string[] }>();
-      for (const rd of rdRaw) {
-        if (!rd.game || !rd.date) continue;
-        const gid = typeof rd.game === "object" ? rd.game.id : rd.game;
-        if (!gid) continue;
-        const pn = rd.platform?.name || "";
-        const entry = metaMap.get(gid);
-        if (!entry) {
-          metaMap.set(gid, { date: rd.date, platforms: pn ? [pn] : [] });
-        } else {
-          if (rd.date < entry.date) entry.date = rd.date;
-          if (pn && !entry.platforms.includes(pn)) entry.platforms.push(pn);
-        }
+      // Sort deterministically by hypes desc, rating desc before deduplicating by normalized title
+      const ranked = gRaw
+        .filter(
+          (g): g is RawIgdbGame & { first_release_date: number } =>
+            Boolean(g.id && g.name?.trim() && typeof g.first_release_date === "number"),
+        )
+        .sort(
+          (a, b) =>
+            (b.hypes ?? 0) - (a.hypes ?? 0) ||
+            (b.rating ?? 0) - (a.rating ?? 0) ||
+            a.first_release_date - b.first_release_date,
+        );
+
+      const seenNames = new Set<string>();
+      const seenIds = new Set<number>();
+      const byDay = new Map<number, Array<RawIgdbGame & { first_release_date: number }>>();
+      const MAX_PER_DAY = 12;
+
+      for (const g of ranked) {
+        if (seenIds.has(g.id)) continue;
+        const normName = g.name.trim().toLowerCase().replace(/\s+/g, " ");
+        if (!normName || seenNames.has(normName)) continue;
+
+        const utcDay = new Date(g.first_release_date * 1000).getUTCDate();
+        const bucket = byDay.get(utcDay) ?? [];
+        if (bucket.length >= MAX_PER_DAY) continue;
+
+        seenIds.add(g.id);
+        seenNames.add(normName);
+        bucket.push(g);
+        byDay.set(utcDay, bucket);
       }
 
-      // Group unique game IDs by UTC day of month and pick up to 120 round-robin across days
-      const byDay = new Map<number, number[]>();
-      for (const [gid, meta] of metaMap.entries()) {
-        const utcDay = new Date(meta.date * 1000).getUTCDate();
-        const list = byDay.get(utcDay);
-        if (list) list.push(gid);
-        else byDay.set(utcDay, [gid]);
-      }
-
+      // Distribute round-robin across all UTC days up to 180 total games
       const sortedDays = [...byDay.keys()].sort((a, b) => a - b);
-      const ids: number[] = [];
-      const MAX_RELEASES = 120;
+      const selected: Array<RawIgdbGame & { first_release_date: number }> = [];
+      const MAX_RELEASES = 180;
       let round = 0;
       let addedInRound = true;
-      while (ids.length < MAX_RELEASES && addedInRound) {
+      while (selected.length < MAX_RELEASES && addedInRound) {
         addedInRound = false;
         for (const day of sortedDays) {
           const bucket = byDay.get(day)!;
           if (round < bucket.length) {
-            ids.push(bucket[round]);
+            selected.push(bucket[round]);
             addedInRound = true;
-            if (ids.length >= MAX_RELEASES) break;
+            if (selected.length >= MAX_RELEASES) break;
           }
         }
         round++;
       }
 
-      if (!ids.length) {
-        await cacheSet(cacheKey, [], RELEASES_TTL_MS);
-        return jsonResponse<IgdbResponse>({
-          action: "releases",
-          releases: [],
-          cached: false,
-        });
-      }
+      // Order chronologically by UTC day, preserving hypes desc / rating desc priority within each day
+      selected.sort((a, b) => {
+        const dayDiff =
+          new Date(a.first_release_date * 1000).getUTCDate() -
+          new Date(b.first_release_date * 1000).getUTCDate();
+        if (dayDiff !== 0) return dayDiff;
+        return (
+          (b.hypes ?? 0) - (a.hypes ?? 0) ||
+          (b.rating ?? 0) - (a.rating ?? 0) ||
+          a.first_release_date - b.first_release_date
+        );
+      });
 
-      const gRaw = await queryIgdb<RawIgdbGame>(
-        creds,
-        "games",
-        `fields name,cover.image_id,genres.name,involved_companies.developer,involved_companies.company.name,platforms.name,summary,rating; where id = (${ids.join(",")}); limit 150;`,
-      );
-
-      const byId = new Map(gRaw.map((g) => [g.id, g]));
-      const releases: IgdbReleaseItem[] = [];
-      for (const gid of ids) {
-        const meta = metaMap.get(gid);
-        const g = byId.get(gid);
-        if (!meta || !g) continue;
-        const rawPlatforms = (g.platforms ?? [])
+      const releases: IgdbReleaseItem[] = selected.map((g) => ({
+        id: g.id,
+        name: g.name.trim(),
+        cover_url: g.cover?.image_id ? igdbImageUrl(g.cover.image_id, "cover_big") : null,
+        cover_small_url: g.cover?.image_id
+          ? igdbImageUrl(g.cover.image_id, "cover_small")
+          : null,
+        first_release_date: g.first_release_date,
+        platforms: (g.platforms ?? [])
           .map((p) => p.name)
-          .filter((n): n is string => Boolean(n));
-        const platforms = rawPlatforms.length ? rawPlatforms : meta.platforms;
-        releases.push({
-          id: g.id,
-          name: g.name,
-          cover_url: g.cover?.image_id ? igdbImageUrl(g.cover.image_id, "cover_big") : null,
-          cover_small_url: g.cover?.image_id
-            ? igdbImageUrl(g.cover.image_id, "cover_small")
-            : null,
-          first_release_date: meta.date,
-          platforms,
-          genres: (g.genres ?? [])
-            .map((gn) => gn.name)
-            .filter((n): n is string => Boolean(n)),
-          developer: extractDeveloper(g.involved_companies),
-          summary: g.summary ?? null,
-          rating: typeof g.rating === "number" ? Math.round(g.rating) : null,
-        });
-      }
+          .filter((n): n is string => Boolean(n)),
+        genres: (g.genres ?? [])
+          .map((gn) => gn.name)
+          .filter((n): n is string => Boolean(n)),
+        developer: extractDeveloper(g.involved_companies),
+        summary: g.summary ?? null,
+        rating: typeof g.rating === "number" ? Math.round(g.rating) : null,
+      }));
 
-      releases.sort((a, b) => a.first_release_date - b.first_release_date);
       await cacheSet(cacheKey, releases, RELEASES_TTL_MS);
 
       return jsonResponse<IgdbResponse>({

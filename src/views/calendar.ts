@@ -74,6 +74,7 @@ function groupReleasesByDay(
   month: number,
 ): Map<number, IgdbReleaseItem[]> {
   const map = new Map<number, IgdbReleaseItem[]>();
+  const seenByDay = new Map<number, Set<string>>();
   for (const r of releases) {
     if (!r.first_release_date) continue;
     // IGDB release_dates timestamps are UTC midnight — always use UTC getters
@@ -81,6 +82,16 @@ function groupReleasesByDay(
     const d = new Date(r.first_release_date * 1000);
     if (d.getUTCFullYear() === year && d.getUTCMonth() === month) {
       const day = d.getUTCDate();
+      const titleKey = r.name.trim().toLowerCase();
+      let seen = seenByDay.get(day);
+      if (!seen) {
+        seen = new Set<string>();
+        seenByDay.set(day, seen);
+      }
+      // Preserve backend priority order (hypes desc) and defensively dedup same-day titles
+      if (titleKey && seen.has(titleKey)) continue;
+      if (titleKey) seen.add(titleKey);
+
       const arr = map.get(day) ?? [];
       arr.push(r);
       map.set(day, arr);
