@@ -41,7 +41,7 @@ function getLightbox(): HTMLDialogElement {
   );
   dialogEl.setAttribute("aria-label", "Visualizador de captura de tela");
   dialogEl.innerHTML = `
-    <div class="lightbox-frame">
+    <div class="lightbox-frame" id="lb-frame">
       <button type="button" class="lightbox-nav" id="lb-prev" aria-label="Captura anterior">
         ${icon("chevron-left", "", 20)}
       </button>
@@ -71,6 +71,40 @@ function getLightbox(): HTMLDialogElement {
       step(1);
     }
   });
+
+  // Touch swipe navigation (left = next, right = prev)
+  const frame = dialogEl.querySelector<HTMLElement>("#lb-frame");
+  let touchStartX: number | null = null;
+  let touchStartY: number | null = null;
+
+  frame?.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) return;
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+    },
+    { passive: true },
+  );
+
+  frame?.addEventListener(
+    "touchend",
+    (e) => {
+      if (touchStartX === null || touchStartY === null || !e.changedTouches.length) {
+        return;
+      }
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      touchStartX = null;
+      touchStartY = null;
+
+      // Require clear horizontal swipe >= 44px and dominant X axis
+      if (Math.abs(dx) >= 44 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        step(dx < 0 ? 1 : -1);
+      }
+    },
+    { passive: true },
+  );
 
   dialogEl.addEventListener("close", () => {
     const img = dialogEl?.querySelector<HTMLImageElement>("#lb-img");

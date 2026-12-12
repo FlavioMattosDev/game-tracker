@@ -24,7 +24,7 @@ function getConfirmDialog(): HTMLDialogElement {
     <form method="dialog" id="confirm-dialog-form">
       <div class="confirm-body">
         <div class="confirm-icon" id="confirm-dialog-icon">${icon("trash", "", 22)}</div>
-        <h1 class="modal-title" id="confirm-dialog-title">Confirmar</h1>
+        <h2 class="modal-title" id="confirm-dialog-title">Confirmar</h2>
         <p class="confirm-msg" id="confirm-dialog-msg"></p>
       </div>
       <div class="modal-footer confirm-footer">

@@ -6,11 +6,37 @@ const BASE_HEADERS: Record<string, string> = {
   "x-content-type-options": "nosniff",
 };
 
-export function jsonResponse<T>(data: T, status = 200, extraHeaders?: Record<string, string>): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: extraHeaders ? { ...BASE_HEADERS, ...extraHeaders } : BASE_HEADERS,
-  });
+export function jsonResponse<T>(
+  data: T,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const headers: Record<string, string> = { ...BASE_HEADERS };
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers[k.toLowerCase()] = v;
+    }
+  }
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+export function cachedJsonResponse<T>(
+  data: T,
+  options: {
+    browserCacheControl: string;
+    cdnCacheControl: string;
+    vary?: string;
+    status?: number;
+  },
+): Response {
+  const extra: Record<string, string> = {
+    "cache-control": options.browserCacheControl,
+    "netlify-cdn-cache-control": options.cdnCacheControl,
+  };
+  if (options.vary) {
+    extra.vary = options.vary;
+  }
+  return jsonResponse(data, options.status ?? 200, extra);
 }
 
 export function errorResponse(
@@ -18,14 +44,18 @@ export function errorResponse(
   status = 400,
   code?: string,
   details?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Response {
   const body: ApiErrorResponse = { error };
   if (code) body.code = code;
   if (details !== undefined) body.details = details;
-  return jsonResponse(body, status);
+  return jsonResponse(body, status, extraHeaders);
 }
 
-export function conflictResponse<T>(current: T, message = "Conflito de versão: o registro foi alterado em outro dispositivo."): Response {
+export function conflictResponse<T>(
+  current: T,
+  message = "Conflito de versão: o registro foi alterado em outro dispositivo.",
+): Response {
   const body: ConflictResponse<T> = {
     error: message,
     code: "CONFLICT",

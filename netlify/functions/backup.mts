@@ -1,5 +1,10 @@
 import type { Config, Context } from "@netlify/functions";
-import type { BackupImportResponse, BackupPayloadV2 } from "../../src/types/models.ts";
+import type {
+  BackupImportResponse,
+  BackupPayloadV2,
+  Game,
+  Playthrough,
+} from "../../src/types/models.ts";
 import { requireUser } from "../lib/auth.mts";
 import {
   errorResponse,
@@ -22,6 +27,57 @@ import {
 
 // Keep below Netlify's 6 MB buffered function payload limit
 const MAX_BACKUP_BYTES = 4.5 * 1024 * 1024;
+
+function mergePlaythroughs(
+  existing?: Playthrough[],
+  incoming?: Playthrough[],
+): Playthrough[] | undefined {
+  if (!existing?.length && !incoming?.length) return undefined;
+  const map = new Map<string, Playthrough>();
+  for (const p of existing ?? []) map.set(p.id, p);
+  for (const p of incoming ?? []) map.set(p.id, p);
+  const merged = [...map.values()].slice(0, 100);
+  return merged.length ? merged : undefined;
+}
+
+function deduplicateGames(games: Game[]): Game[] {
+  const byId = new Map<string, Game>();
+  const igdbToId = new Map<number, string>();
+
+  for (const g of games) {
+    const existingId =
+      byId.has(g.id)
+        ? g.id
+        : g.igdb?.id !== undefined
+          ? igdbToId.get(g.igdb.id)
+          : undefined;
+
+    if (existingId) {
+      const prev = byId.get(existingId)!;
+      const merged: Game = {
+        ...prev,
+        ...g,
+        id: prev.id,
+        igdb: g.igdb ?? prev.igdb,
+        tags: dedupeTags([...(prev.tags ?? []), ...(g.tags ?? [])]),
+        playthroughs: mergePlaythroughs(prev.playthroughs, g.playthroughs),
+        createdAt: Math.min(prev.createdAt, g.createdAt),
+      };
+      if (!merged.tags?.length) merged.tags = undefined;
+      byId.set(prev.id, merged);
+      if (merged.igdb?.id !== undefined) {
+        igdbToId.set(merged.igdb.id, merged.id);
+      }
+    } else {
+      byId.set(g.id, g);
+      if (g.igdb?.id !== undefined) {
+        igdbToId.set(g.igdb.id, g.id);
+      }
+    }
+  }
+
+  return [...byId.values()];
+}
 
 export default async (req: Request, context: Context): Promise<Response> => {
   const auth = await requireUser(context);
@@ -67,9 +123,8 @@ export default async (req: Request, context: Context): Promise<Response> => {
       .map(sanitizeImportedGame)
       .filter((g): g is NonNullable<typeof g> => g !== null);
 
-    // Deduplicate imported games by id
-    const importedGameMap = new Map(cleanGames.map((g) => [g.id, g]));
-    const uniqueGames = [...importedGameMap.values()];
+    // Deduplicate imported games by id AND igdb.id
+    const uniqueGames = deduplicateGames(cleanGames);
 
     const allTagCandidates = [
       ...parsed.data.tags,
@@ -91,15 +146,53 @@ export default async (req: Request, context: Context): Promise<Response> => {
         doc.tags = cleanTags;
         doc.lists = uniqueLists.map((l) => ({ ...l, updatedAt: now, version: 1 }));
       } else {
-        // Merge games by id
-        const gameMap = new Map(doc.games.map((g) => [g.id, g]));
+        // Merge games by id AND igdb.id (preserving existing id & playthroughs)
+        const gameMap = new Map<string, Game>();
+        const igdbToId = new Map<number, string>();
+        for (const existing of doc.games) {
+          gameMap.set(existing.id, existing);
+          if (existing.igdb?.id !== undefined) {
+            igdbToId.set(existing.igdb.id, existing.id);
+          }
+        }
+
         for (const g of uniqueGames) {
-          const prev = gameMap.get(g.id);
-          gameMap.set(g.id, {
-            ...g,
-            updatedAt: now,
-            version: prev ? (prev.version ?? 1) + 1 : 1,
-          });
+          const matchedId =
+            gameMap.has(g.id)
+              ? g.id
+              : g.igdb?.id !== undefined
+                ? igdbToId.get(g.igdb.id)
+                : undefined;
+
+          if (matchedId) {
+            const prev = gameMap.get(matchedId)!;
+            const mergedTags = dedupeTags([...(prev.tags ?? []), ...(g.tags ?? [])]);
+            const merged: Game = {
+              ...prev,
+              ...g,
+              id: prev.id,
+              igdb: g.igdb ?? prev.igdb,
+              tags: mergedTags.length ? mergedTags : undefined,
+              playthroughs: mergePlaythroughs(prev.playthroughs, g.playthroughs),
+              createdAt: Math.min(prev.createdAt, g.createdAt),
+              updatedAt: now,
+              version: (prev.version ?? 1) + 1,
+            };
+            gameMap.set(prev.id, merged);
+            if (merged.igdb?.id !== undefined) {
+              igdbToId.set(merged.igdb.id, merged.id);
+            }
+          } else {
+            const created: Game = {
+              ...g,
+              updatedAt: now,
+              version: 1,
+            };
+            gameMap.set(created.id, created);
+            if (created.igdb?.id !== undefined) {
+              igdbToId.set(created.igdb.id, created.id);
+            }
+          }
         }
         doc.games = [...gameMap.values()].sort((a, b) => b.createdAt - a.createdAt);
 

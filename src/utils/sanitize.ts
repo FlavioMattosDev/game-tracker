@@ -49,6 +49,25 @@ export function safeUrl(raw: unknown): string | null {
   }
 }
 
+/**
+ * Validates and normalizes strictly HTTPS URLs (used for external cover URLs).
+ */
+export function safeHttpsUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export interface NormalizedTag {
   display: string;
   key: string;

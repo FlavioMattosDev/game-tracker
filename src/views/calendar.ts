@@ -3,21 +3,23 @@ import { closeDialog, ensureDialogMount, openDialog } from "../components/dialog
 import { openDetailModal } from "../components/detailModal";
 import { openLightbox } from "../components/lightbox";
 import {
-  COLORS,
   DAY_NAMES,
+  getDeterministicCoverGradient,
   MONTH_NAMES,
   STATUS,
 } from "../config/constants";
 import {
   createAbortableController,
   fetchReleases,
-  fetchScreenshots,
+  fetchScreenshotsResult,
+  igdbImageUrl,
   igdbScreenshotUrl,
 } from "../services/igdb";
 import { store } from "../state/store";
 import type { Game, IgdbReleaseItem } from "../types/models";
+import { diffDays, formatDateBR, todayIso } from "../utils/dates";
 import { icon } from "../utils/icons";
-import { esc, safeUrl } from "../utils/sanitize";
+import { esc, safeInitial, safeUrl } from "../utils/sanitize";
 import { showToast } from "../utils/toast";
 
 let initialized = false;
@@ -32,6 +34,7 @@ let calError: string | null = null;
 let loadedMonthKey: string | null = null;
 let lastObservedUserId: string | null = null;
 let lastObservedIgdbConfigured = false;
+let mobileMediaQuery: MediaQueryList | null = null;
 
 const monthFetchController = createAbortableController();
 const screenshotsController = createAbortableController();
@@ -43,25 +46,59 @@ let activeDayNumber: number | null = null;
 let gameDialog: HTMLDialogElement | null = null;
 let activeReleaseId: number | null = null;
 let returnToDayNumber: number | null = null;
+let activeReleaseScreenshotIds: string[] = [];
 let activeReleaseScreenshotUrls: string[] = [];
 
 function monthKey(year: number, month: number): string {
   return `${year}-${String(month + 1).padStart(2, "0")}`;
 }
 
+function isMobileViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return (mobileMediaQuery ?? window.matchMedia("(max-width: 640px)")).matches;
+}
+
 function findGameInLibrary(igdbId: number): Game | undefined {
-  return store.getState().games.find((g) => g.igdb?.id === igdbId);
+  return store.findGameByIgdbId(igdbId);
+}
+
+function resolveReleaseCover(r: IgdbReleaseItem, small = false): string | null {
+  if (r.coverImageId) {
+    return igdbImageUrl(r.coverImageId, small ? "cover_small" : "cover_big_2x");
+  }
+  return safeUrl(small ? r.cover_small_url || r.cover_url : r.cover_url || r.cover_small_url);
 }
 
 function getFilteredReleases(): IgdbReleaseItem[] {
-  if (calPlatFilter === "all") return calReleases;
-  return calReleases.filter((r) => r.platforms.includes(calPlatFilter));
+  const search = store.getRouteSearch("calendar").trim().toLowerCase();
+  return calReleases.filter((r) => {
+    const plats = r.releasePlatforms?.length ? r.releasePlatforms : r.platforms;
+    if (calPlatFilter !== "all" && !plats.includes(calPlatFilter) && !r.platforms.includes(calPlatFilter)) {
+      return false;
+    }
+    if (search) {
+      const hay = [
+        r.name,
+        r.developer ?? "",
+        ...(r.developers ?? []),
+        ...(r.genres ?? []),
+        ...(r.platforms ?? []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
 }
 
 function getAvailablePlatforms(): string[] {
   const set = new Set<string>();
   for (const r of calReleases) {
-    for (const p of r.platforms) {
+    const plats = r.releasePlatforms?.length ? r.releasePlatforms : r.platforms;
+    for (const p of plats) {
       if (p) set.add(p);
     }
   }
@@ -78,17 +115,15 @@ function groupReleasesByDay(
   for (const r of releases) {
     if (!r.first_release_date) continue;
     // IGDB release_dates timestamps are UTC midnight — always use UTC getters
-    // so negative timezones (e.g. UTC-3 Brazil) never shift day-1 to previous month.
     const d = new Date(r.first_release_date * 1000);
     if (d.getUTCFullYear() === year && d.getUTCMonth() === month) {
       const day = d.getUTCDate();
-      const titleKey = r.name.trim().toLowerCase();
+      const titleKey = `${r.name.trim().toLowerCase()}#${r.isPort ? "port" : "base"}`;
       let seen = seenByDay.get(day);
       if (!seen) {
         seen = new Set<string>();
         seenByDay.set(day, seen);
       }
-      // Preserve backend priority order (hypes desc) and defensively dedup same-day titles
       if (titleKey && seen.has(titleKey)) continue;
       if (titleKey) seen.add(titleKey);
 
@@ -102,14 +137,163 @@ function groupReleasesByDay(
 
 function renderStatusBadge(game: Game): string {
   const s = STATUS[game.status];
-  return `<span class="badge" style="background:${s.bg};color:${s.color};border:1px solid ${s.border}"><span class="badge-dot" style="background:${s.color}" aria-hidden="true"></span>${esc(s.label)}</span>`;
+  return `<span class="status-badge ${s.className}" data-status="${game.status}"><span class="badge-dot" aria-hidden="true"></span>${esc(s.label)}</span>`;
+}
+
+function resolveWishlistReleaseIso(game: Game): {
+  iso: string | null;
+  human: string | null;
+} {
+  const ig = game.igdb;
+  if (!ig) return { iso: null, human: null };
+
+  // Prefer platform-specific release date matching game.platform when available
+  if (ig.platformReleases?.length) {
+    const platMatch = game.platform
+      ? ig.platformReleases.find(
+          (pr) => pr.platform.toLowerCase() === game.platform.toLowerCase() && pr.date,
+        )
+      : undefined;
+    if (platMatch?.date) {
+      return { iso: platMatch.date, human: platMatch.human ?? formatDateBR(platMatch.date) };
+    }
+  }
+
+  if (ig.releaseDate) {
+    return {
+      iso: ig.releaseDate,
+      human: ig.releaseDateHuman || formatDateBR(ig.releaseDate),
+    };
+  }
+
+  if (ig.platformReleases?.length) {
+    const dated = ig.platformReleases
+      .filter((pr) => Boolean(pr.date))
+      .sort((a, b) => (a.date ?? "").localeCompare(b.date ?? ""))[0];
+    if (dated?.date) {
+      return { iso: dated.date, human: dated.human ?? formatDateBR(dated.date) };
+    }
+  }
+
+  if (ig.releaseDateHuman) {
+    return { iso: null, human: ig.releaseDateHuman };
+  }
+  return { iso: null, human: null };
+}
+
+function renderWishlistRadar(): string {
+  const today = todayIso();
+  const wishlistGames = store
+    .getState()
+    .games.filter((g) => g.status === "wishlist");
+
+  const entries = wishlistGames
+    .map((game) => {
+      const { iso, human } = resolveWishlistReleaseIso(game);
+      if (!iso && !human) return null;
+      const days = iso ? diffDays(today, iso) : null;
+      return { game, iso, human, days };
+    })
+    .filter(
+      (x): x is { game: Game; iso: string | null; human: string | null; days: number | null } =>
+        x !== null,
+    )
+    .sort((a, b) => {
+      // Upcoming/today first, then recently released, then TBD
+      const score = (d: number | null) => {
+        if (d === null) return 999_999;
+        if (d >= 0) return d;
+        return 500_000 + Math.abs(d);
+      };
+      return score(a.days) - score(b.days);
+    })
+    .slice(0, 6);
+
+  if (!entries.length) return "";
+
+  return `
+    <section class="cal-radar-card" aria-label="Radar Meus Lançamentos da Wishlist">
+      <div class="cal-radar-header">
+        <h2 class="cal-radar-title">
+          <span style="color:var(--accent-bright)" aria-hidden="true">${icon("compass", "", 17)}</span>
+          <span>Radar — Meus Lançamentos</span>
+          <span class="tab-count">${entries.length}</span>
+        </h2>
+        <span class="field-hint">Jogos da sua Wishlist com data prevista no IGDB</span>
+      </div>
+      <div class="cal-radar-list">
+        ${entries
+          .map(({ game, iso, human, days }) => {
+            const cover =
+              safeUrl(game.coverUrl) ||
+              (game.igdb?.coverImageId
+                ? igdbImageUrl(game.igdb.coverImageId, "cover_small")
+                : safeUrl(game.igdb?.cover_url));
+            const grad = getDeterministicCoverGradient(game.id || game.title);
+
+            let countdownText = human || "Em breve";
+            let countdownClass = "game-type-badge";
+            if (days !== null) {
+              if (days > 0) {
+                countdownText = `Lança em ${days} dia${days !== 1 ? "s" : ""}`;
+                countdownClass = "game-type-badge game-type-badge--remake";
+              } else if (days === 0) {
+                countdownText = "Lança hoje!";
+                countdownClass = "game-type-badge game-type-badge--base";
+              } else {
+                countdownText = "Já lançado!";
+                countdownClass = "game-type-badge game-type-badge--edition";
+              }
+            }
+
+            const dateMeta = iso ? formatDateBR(iso) : human ?? "";
+
+            return `
+              <div class="cal-radar-item">
+                ${
+                  cover
+                    ? `<img class="cal-day-cover" src="${esc(cover)}" alt="" loading="lazy" decoding="async" />`
+                    : `<div class="cal-day-cover-ph" style="background:${grad.bg};color:#fff" aria-hidden="true">${esc(safeInitial(game.title))}</div>`
+                }
+                <div class="cal-day-info">
+                  <button
+                    type="button"
+                    class="cal-day-name"
+                    data-radar-detail="${esc(game.id)}"
+                    style="text-align:start;inline-size:100%"
+                    title="${esc(game.title)}"
+                  >${esc(game.title)}</button>
+                  <div class="cal-day-meta">
+                    ${esc([game.platform || "", dateMeta].filter(Boolean).join(" · "))}
+                  </div>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-block-start:6px">
+                    <span class="${countdownClass}">${esc(countdownText)}</span>
+                    ${
+                      days === null || days <= 0
+                        ? `<button
+                            type="button"
+                            class="btn-add-to-lib"
+                            data-radar-start="${esc(game.id)}"
+                          >${icon("play", "", 12)} Mover para Jogando</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
 }
 
 function renderReleaseRow(r: IgdbReleaseItem): string {
   const libGame = findGameInLibrary(r.id);
-  const cover = safeUrl(r.cover_url || r.cover_small_url);
-  const plats = r.platforms.slice(0, 4);
-  const score = r.rating ? Math.round(r.rating) : null;
+  const cover = resolveReleaseCover(r, true);
+  const plats = (r.releasePlatforms?.length ? r.releasePlatforms : r.platforms).slice(0, 4);
+  const score = r.totalRating ?? r.rating ?? r.aggregatedRating ?? null;
+  const roundedScore = score ? Math.round(score) : null;
 
   return `
     <button
@@ -124,8 +308,15 @@ function renderReleaseRow(r: IgdbReleaseItem): string {
           : `<div class="cal-day-cover-ph" aria-hidden="true">${icon("gamepad", "", 18)}</div>`
       }
       <div class="cal-day-info">
-        <div class="cal-day-name">${esc(r.name)}</div>
-        ${r.developer ? `<div class="cal-day-meta">${esc(r.developer)}</div>` : ""}
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span class="cal-day-name">${esc(r.name)}</span>
+          ${r.isPort ? `<span class="game-type-badge game-type-badge--remake">Port</span>` : ""}
+          ${r.gameType && r.gameType !== "Jogo Base" ? `<span class="game-type-badge game-type-badge--dlc">${esc(r.gameType)}</span>` : ""}
+        </div>
+        <div class="cal-day-meta">
+          ${esc([r.developer, r.releaseDateHuman].filter(Boolean).join(" · "))}
+          ${r.hypes && r.hypes > 0 ? ` · ${r.hypes} hypes` : ""}
+        </div>
         ${
           plats.length
             ? `<div class="cal-day-plats">${plats
@@ -134,7 +325,7 @@ function renderReleaseRow(r: IgdbReleaseItem): string {
             : ""
         }
       </div>
-      ${score ? `<span class="cal-day-score" title="Nota IGDB">${score}</span>` : ""}
+      ${roundedScore ? `<span class="cal-day-score" title="Nota IGDB (0–100)">${roundedScore}</span>` : ""}
       ${libGame ? renderStatusBadge(libGame) : ""}
     </button>
   `;
@@ -164,34 +355,50 @@ function renderCalendarGrid(byDay: Map<number, IgdbReleaseItem[]>): string {
     const shown = rels.slice(0, 3);
     const extra = rels.length - 3;
 
-    const inner = `
-      <div class="cal-day-num">${d}</div>
-      ${shown
-        .map((r) => {
-          const libGame = findGameInLibrary(r.id);
-          const smallCover = safeUrl(r.cover_small_url || r.cover_url);
-          const statusTip = libGame ? ` (${STATUS[libGame.status].label})` : "";
-          return `<div class="cal-release${libGame ? " in-lib" : ""}" title="${esc(r.name + statusTip)}">
+    const dayNumHtml =
+      rels.length > 0
+        ? `<button
+            type="button"
+            class="cal-day-num"
+            data-cal-day="${d}"
+            title="Ver todos os ${rels.length} lançamentos do dia ${d}"
+            aria-label="Dia ${d} de ${esc(MONTH_NAMES[calMonth])}: ver ${rels.length} lançamento${rels.length !== 1 ? "s" : ""}"
+          >${d}</button>`
+        : `<div class="cal-day-num">${d}</div>`;
+
+    const chipsHtml = shown
+      .map((r) => {
+        const libGame = findGameInLibrary(r.id);
+        const smallCover = resolveReleaseCover(r, true);
+        const statusTip = libGame ? ` (${STATUS[libGame.status].label})` : "";
+        const portTip = r.isPort ? " [Port]" : "";
+        return `
+          <button
+            type="button"
+            class="cal-release${libGame ? " in-lib" : ""}"
+            data-cal-open-release="${r.id}"
+            title="${esc(r.name + portTip + statusTip)}"
+            aria-label="Abrir detalhes de ${esc(r.name)}${portTip}${statusTip}"
+          >
             ${smallCover ? `<img src="${esc(smallCover)}" alt="" loading="lazy" decoding="async" />` : ""}
             <span class="cal-release-name">${esc(r.name)}</span>
-          </div>`;
-        })
-        .join("")}
-      ${extra > 0 ? `<div class="cal-more">+${extra} mais</div>` : ""}
-    `;
+          </button>
+        `;
+      })
+      .join("");
 
-    if (rels.length > 0) {
-      cells.push(`
-        <button
-          type="button"
-          class="cal-day${isToday ? " today" : ""} has-releases"
-          data-cal-day="${d}"
-          aria-label="${d} de ${esc(MONTH_NAMES[calMonth])}: ${rels.length} lançamento${rels.length !== 1 ? "s" : ""}"
-        >${inner}</button>
-      `);
-    } else {
-      cells.push(`<div class="cal-day${isToday ? " today" : ""}">${inner}</div>`);
-    }
+    const moreHtml =
+      extra > 0
+        ? `<button type="button" class="cal-more" data-cal-day="${d}">+${extra} mais</button>`
+        : "";
+
+    cells.push(`
+      <div class="cal-day${isToday ? " today" : ""}${rels.length > 0 ? " has-releases" : ""}">
+        ${dayNumHtml}
+        ${chipsHtml}
+        ${moreHtml}
+      </div>
+    `);
   }
 
   const total = firstDow + daysInMonth;
@@ -206,11 +413,11 @@ function renderCalendarGrid(byDay: Map<number, IgdbReleaseItem[]>): string {
 function renderMobileAgenda(byDay: Map<number, IgdbReleaseItem[]>): string {
   const days = Array.from(byDay.keys()).sort((a, b) => a - b);
   if (!days.length) {
-    return `<div class="cal-agenda"><p class="field-hint" style="text-align:center;padding:24px 0">Nenhum lançamento para o filtro selecionado.</p></div>`;
+    return `<div class="cal-agenda" style="display:flex"><p class="field-hint" style="text-align:center;padding:24px 0">Nenhum lançamento para o filtro selecionado.</p></div>`;
   }
 
   return `
-    <div class="cal-agenda" role="region" aria-label="Agenda de lançamentos do mês">
+    <div class="cal-agenda" style="display:flex" role="region" aria-label="Agenda de lançamentos do mês">
       ${days
         .map((day) => {
           const rels = byDay.get(day) ?? [];
@@ -250,10 +457,12 @@ function renderCalendarShell(): void {
     calYear === now.getFullYear() && calMonth === now.getMonth();
   const platforms = getAvailablePlatforms();
 
-  // Keep calPlatFilter valid for the loaded month
   if (calPlatFilter !== "all" && !platforms.includes(calPlatFilter)) {
     calPlatFilter = "all";
   }
+
+  const radarHtml = renderWishlistRadar();
+  const search = store.getRouteSearch("calendar").trim();
 
   let bodyHtml = "";
   if (calLoading) {
@@ -299,14 +508,18 @@ function renderCalendarShell(): void {
   } else {
     const filtered = getFilteredReleases();
     const byDay = groupReleasesByDay(filtered, calYear, calMonth);
+    // Single-DOM responsive render (never duplicate desktop grid & mobile agenda simultaneously)
+    const viewMarkup = isMobileViewport()
+      ? renderMobileAgenda(byDay)
+      : renderCalendarGrid(byDay);
+
     bodyHtml = `
-      ${renderCalendarGrid(byDay)}
-      ${renderMobileAgenda(byDay)}
+      ${viewMarkup}
       ${
         calReleases.length === 0
           ? `<p class="field-hint" style="text-align:center;margin-top:14px">Nenhum lançamento encontrado na IGDB para ${esc(MONTH_NAMES[calMonth])} ${calYear}.</p>`
           : filtered.length === 0
-            ? `<p class="field-hint" style="text-align:center;margin-top:14px">Nenhum lançamento encontrado para a plataforma "${esc(calPlatFilter)}".</p>`
+            ? `<p class="field-hint" style="text-align:center;margin-top:14px">Nenhum lançamento encontrado${search ? ` para "${esc(search)}"` : calPlatFilter !== "all" ? ` na plataforma "${esc(calPlatFilter)}"` : ""}.</p>`
             : ""
       }
     `;
@@ -332,7 +545,7 @@ function renderCalendarShell(): void {
       </div>
 
       ${
-        platforms.length > 0 && !calLoading && calConfigured
+        platforms.length > 0 && !calLoading && calConfigured && !calRequiresAuth
           ? `<div class="cal-platform-filter" role="group" aria-label="Filtrar lançamentos por plataforma">
               ${["all", ...platforms]
                 .map(
@@ -349,6 +562,8 @@ function renderCalendarShell(): void {
       }
     </div>
 
+    ${radarHtml}
+
     <div id="cal-body">${bodyHtml}</div>
   `;
 }
@@ -357,7 +572,6 @@ async function loadMonthReleases(force = false): Promise<void> {
   const key = monthKey(calYear, calMonth);
   const state = store.getState();
 
-  // Wait until store finishes initial bootstrap so igdbConfigured is known
   if (!state.initialized && state.loading) {
     calLoading = true;
     calError = null;
@@ -366,7 +580,6 @@ async function loadMonthReleases(force = false): Promise<void> {
     return;
   }
 
-  // Avoid firing a 503 POST /api/igdb when server IGDB proxy is unconfigured
   if (!state.igdbConfigured) {
     monthFetchController.abort();
     calConfigured = false;
@@ -395,11 +608,11 @@ async function loadMonthReleases(force = false): Promise<void> {
     if (signal.aborted) return;
 
     calConfigured = res.configured;
-    calRequiresAuth = Boolean(res.requiresAuth);
+    calRequiresAuth = Boolean(res.requiresAuth || res.errorKind === "auth_required");
     calReleases = res.releases;
     calError = res.error ?? null;
     loadedMonthKey =
-      !res.configured || res.requiresAuth || res.error ? null : key;
+      !res.configured || calRequiresAuth || res.error ? null : key;
     calLoading = false;
     renderCalendarShell();
   } catch (err) {
@@ -498,23 +711,32 @@ function openDayDialog(day: number): void {
 
 function renderReleaseDetailContent(r: IgdbReleaseItem): void {
   if (!gameDialog) return;
-  const cover = safeUrl(r.cover_url);
+  const cover = resolveReleaseCover(r, false);
+  const grad = getDeterministicCoverGradient(r.name);
   const year = r.first_release_date
     ? new Date(r.first_release_date * 1000).getUTCFullYear()
     : null;
   const libGame = findGameInLibrary(r.id);
 
-  const sub = [r.developer, year].filter(Boolean).join(" · ");
+  const sub = [r.developer, r.releaseDateHuman ?? year].filter(Boolean).join(" · ");
   const infoChips: Array<[string, string]> = [];
   if (r.developer) infoChips.push(["Desenvolvedor", r.developer]);
-  if (r.first_release_date) {
+  if (r.releaseDate) {
+    infoChips.push(["Lançamento", formatDateBR(r.releaseDate)]);
+  } else if (r.releaseDateHuman) {
+    infoChips.push(["Previsão", r.releaseDateHuman]);
+  } else if (r.first_release_date) {
     const exactDate = new Date(r.first_release_date * 1000).toLocaleDateString(
       "pt-BR",
       { day: "2-digit", month: "long", year: "numeric", timeZone: "UTC" },
     );
     infoChips.push(["Lançamento", exactDate]);
   }
-  if (r.platforms.length) infoChips.push(["Plataformas", r.platforms.join(", ")]);
+  const displayPlats = r.releasePlatforms?.length ? r.releasePlatforms : r.platforms;
+  if (displayPlats.length) infoChips.push(["Plataformas", displayPlats.join(", ")]);
+  if (r.hypes && r.hypes > 0) infoChips.push(["Hype IGDB", `${r.hypes} seguidores`]);
+
+  const score = r.totalRating ?? r.rating ?? r.aggregatedRating ?? null;
 
   const ctaHtml = libGame
     ? `<button type="button" class="cgm-wishlist-btn added" data-cgm-open-lib="${esc(libGame.id)}">
@@ -530,16 +752,19 @@ function renderReleaseDetailContent(r: IgdbReleaseItem): void {
     <div class="detail-hero">
       <div
         class="hero-bg"
-        style="${cover ? `background-image:url('${esc(cover)}')` : `background:${COLORS[0].bg}`}"
+        style="${cover ? `background-image:url('${esc(cover)}')` : `background:${grad.bg}`}"
       ></div>
       <div class="hero-content">
         ${
           cover
             ? `<img class="detail-cover-img" src="${esc(cover)}" alt="Capa de ${esc(r.name)}" />`
-            : `<div class="detail-cover-ph" aria-hidden="true">${icon("gamepad", "", 28)}</div>`
+            : `<div class="detail-cover-ph" style="background:${grad.bg}" aria-hidden="true">${icon("gamepad", "", 28)}</div>`
         }
         <div class="hero-text">
-          <h2 class="detail-game-title" id="cal-game-dialog-title">${esc(r.name)}</h2>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2 class="detail-game-title" id="cal-game-dialog-title">${esc(r.name)}</h2>
+            ${r.isPort ? `<span class="game-type-badge game-type-badge--remake">Port</span>` : ""}
+          </div>
           ${sub ? `<div class="detail-game-sub">${esc(sub)}</div>` : ""}
           ${
             r.genres.length
@@ -569,14 +794,14 @@ function renderReleaseDetailContent(r: IgdbReleaseItem): void {
       ${ctaHtml}
 
       ${
-        r.rating
+        score
           ? `<div class="igdb-rating-bar">
               <div>
-                <div class="igdb-score-num">${Math.round(r.rating)}</div>
+                <div class="igdb-score-num">${Math.round(score)}</div>
                 <div class="igdb-score-label">IGDB Score</div>
               </div>
               <div class="igdb-bar-track" aria-hidden="true">
-                <div class="igdb-bar-fill" style="width:${Math.max(0, Math.min(100, Math.round(r.rating)))}%"></div>
+                <div class="igdb-bar-fill" style="width:${Math.max(0, Math.min(100, Math.round(score)))}%"></div>
               </div>
             </div>`
           : ""
@@ -618,15 +843,20 @@ async function addReleaseToWishlist(r: IgdbReleaseItem, btn: HTMLButtonElement):
     return;
   }
 
-  // Respect active platform filter when adding to wishlist
+  const releasePlats = r.releasePlatforms?.length ? r.releasePlatforms : r.platforms;
   const chosenPlatform =
-    calPlatFilter !== "all" && r.platforms.includes(calPlatFilter)
+    calPlatFilter !== "all" && releasePlats.includes(calPlatFilter)
       ? calPlatFilter
-      : r.platforms[0] ?? "";
+      : releasePlats[0] ?? r.platforms[0] ?? "";
 
   const year = r.first_release_date
     ? new Date(r.first_release_date * 1000).getUTCFullYear()
     : null;
+  const isoReleaseDate =
+    r.releaseDate ??
+    (r.first_release_date
+      ? new Date(r.first_release_date * 1000).toISOString().slice(0, 10)
+      : null);
 
   btn.disabled = true;
   try {
@@ -636,23 +866,31 @@ async function addReleaseToWishlist(r: IgdbReleaseItem, btn: HTMLButtonElement):
       status: "wishlist",
       rating: 0,
       hours: 0,
-      colorIdx: Math.floor(Math.random() * COLORS.length),
       notes: "",
       igdb: {
         id: r.id,
         name: r.name,
+        gameType: r.gameType ?? null,
+        coverImageId: r.coverImageId ?? null,
         cover_url: safeUrl(r.cover_url),
         summary: r.summary,
         genres: r.genres,
         rating: r.rating,
+        aggregatedRating: r.aggregatedRating ?? null,
+        totalRating: r.totalRating ?? null,
+        hypes: r.hypes ?? null,
         year,
+        releaseDate: isoReleaseDate,
+        releaseDateHuman: r.releaseDateHuman ?? null,
         developer: r.developer,
+        developers: r.developers,
+        publishers: r.publishers,
         platforms: r.platforms,
-        screenshots: [],
+        screenshots: [...activeReleaseScreenshotIds],
+        screenshotImageIds: [...activeReleaseScreenshotIds],
       },
     });
     showToast(`"${r.name}" adicionado à Wishlist!`, { tone: "success" });
-    // Re-render modal & calendar while keeping calPlatFilter intact
     if (activeReleaseId === r.id && gameDialog?.open) {
       renderReleaseDetailContent(r);
       renderLoadedScreenshotsIntoModal();
@@ -668,16 +906,16 @@ async function addReleaseToWishlist(r: IgdbReleaseItem, btn: HTMLButtonElement):
 }
 
 function renderLoadedScreenshotsIntoModal(): void {
-  if (!gameDialog || !activeReleaseScreenshotUrls.length) return;
+  if (!gameDialog || !activeReleaseScreenshotIds.length) return;
   const wrap = gameDialog.querySelector<HTMLElement>("#cgm-ss-section");
   const strip = gameDialog.querySelector<HTMLElement>("#cgm-screenshots");
   if (!wrap || !strip) return;
   wrap.hidden = false;
-  strip.innerHTML = activeReleaseScreenshotUrls
+  strip.innerHTML = activeReleaseScreenshotIds
     .map(
-      (url, idx) => `
+      (sid, idx) => `
       <button type="button" class="ss-thumb-btn" data-cgm-ss-idx="${idx}" aria-label="Ampliar screenshot ${idx + 1}">
-        <img class="ss-thumb" src="${esc(url.replace("t_screenshot_huge", "t_screenshot_big"))}" alt="" loading="lazy" decoding="async" />
+        <img class="ss-thumb" src="${esc(igdbScreenshotUrl(sid, "screenshot_med"))}" alt="" loading="lazy" decoding="async" />
       </button>`,
     )
     .join("");
@@ -735,6 +973,7 @@ function getGameDialog(): HTMLDialogElement {
     screenshotsController.abort();
     activeReleaseId = null;
     returnToDayNumber = null;
+    activeReleaseScreenshotIds = [];
     activeReleaseScreenshotUrls = [];
   });
 
@@ -750,25 +989,22 @@ async function openReleaseDetail(
 
   activeReleaseId = r.id;
   returnToDayNumber = fromDay;
+  activeReleaseScreenshotIds = [];
   activeReleaseScreenshotUrls = [];
 
   const dlg = getGameDialog();
   renderReleaseDetailContent(r);
   openDialog(dlg, "#cgm-close-btn");
 
-  // Guarded lazy screenshots fetch (fixes stale modal race condition)
   const signal = screenshotsController.next();
-  try {
-    const ids = await fetchScreenshots(r.id, signal);
-    if (signal.aborted || activeReleaseId !== r.id || !dlg.open) return;
-    if (ids.length > 0) {
-      activeReleaseScreenshotUrls = ids
-        .slice(0, 8)
-        .map((sid) => igdbScreenshotUrl(sid, "screenshot_huge"));
-      renderLoadedScreenshotsIntoModal();
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") return;
+  const res = await fetchScreenshotsResult(r.id, signal);
+  if (signal.aborted || activeReleaseId !== r.id || !dlg.open) return;
+  if (res.ok && res.data.length > 0) {
+    activeReleaseScreenshotIds = res.data.slice(0, 8);
+    activeReleaseScreenshotUrls = activeReleaseScreenshotIds.map((sid) =>
+      igdbScreenshotUrl(sid, "screenshot_huge"),
+    );
+    renderLoadedScreenshotsIntoModal();
   }
 }
 
@@ -799,10 +1035,11 @@ export function renderCalendarView(): void {
   const key = monthKey(calYear, calMonth);
   if (!calConfigured || (loadedMonthKey !== key && !calLoading)) {
     calConfigured = true;
-    void loadMonthReleases(true);
-  } else {
-    renderCalendarShell();
+    void loadMonthReleases(false);
+    return;
   }
+
+  renderCalendarShell();
 }
 
 export function initCalendarView(): void {
@@ -812,93 +1049,115 @@ export function initCalendarView(): void {
   const container = document.getElementById("calendar-page");
   if (!container) return;
 
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    mobileMediaQuery = window.matchMedia("(max-width: 640px)");
+    mobileMediaQuery.addEventListener("change", () => {
+      if (store.getState().route === "calendar") {
+        renderCalendarShell();
+      }
+    });
+  }
+
   container.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
 
-    const actionBtn = target.closest<HTMLButtonElement>("[data-cal-action]");
-    if (actionBtn) {
-      const action = actionBtn.dataset.calAction;
-      if (action === "prev") {
-        calMonth--;
-        if (calMonth < 0) {
-          calMonth = 11;
-          calYear--;
-        }
-        calReleases = [];
-        loadedMonthKey = null;
-        void loadMonthReleases(true);
-      } else if (action === "next") {
-        calMonth++;
-        if (calMonth > 11) {
-          calMonth = 0;
-          calYear++;
-        }
-        calReleases = [];
-        loadedMonthKey = null;
-        void loadMonthReleases(true);
-      } else if (action === "today") {
-        const now = new Date();
-        calYear = now.getFullYear();
-        calMonth = now.getMonth();
-        calReleases = [];
-        loadedMonthKey = null;
-        void loadMonthReleases(true);
-      } else if (action === "retry") {
-        void loadMonthReleases(true);
-      } else if (action === "open-auth") {
-        openAuthModal("login");
-      }
+    const radarDetail = target.closest<HTMLButtonElement>("[data-radar-detail]");
+    if (radarDetail?.dataset.radarDetail) {
+      openDetailModal(radarDetail.dataset.radarDetail);
       return;
     }
 
-    const platBtn = target.closest<HTMLButtonElement>("[data-cal-plat]");
-    if (platBtn?.dataset.calPlat) {
-      calPlatFilter = platBtn.dataset.calPlat;
-      renderCalendarShell();
+    const radarStart = target.closest<HTMLButtonElement>("[data-radar-start]");
+    if (radarStart?.dataset.radarStart) {
+      const gid = radarStart.dataset.radarStart;
+      radarStart.disabled = true;
+      void store
+        .quickSetStatus(gid, "playing")
+        .then((updated) => {
+          showToast(`"${updated.title}" movido para Jogando!`, { tone: "success" });
+        })
+        .catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : "Erro ao mover jogo.",
+            { tone: "error" },
+          );
+          radarStart.disabled = false;
+        });
+      return;
+    }
+
+    const openRel = target.closest<HTMLButtonElement>("[data-cal-open-release]");
+    if (openRel) {
+      const id = Number(openRel.dataset.calOpenRelease);
+      if (Number.isFinite(id)) {
+        void openReleaseDetail(id, null);
+      }
       return;
     }
 
     const dayBtn = target.closest<HTMLButtonElement>("[data-cal-day]");
     if (dayBtn) {
-      const day = Number(dayBtn.dataset.calDay);
-      if (Number.isFinite(day)) openDayDialog(day);
+      const d = Number(dayBtn.dataset.calDay);
+      if (Number.isFinite(d)) openDayDialog(d);
       return;
     }
 
-    const agendaRow = target.closest<HTMLButtonElement>("[data-cal-open-release]");
-    if (agendaRow) {
-      const id = Number(agendaRow.dataset.calOpenRelease);
-      if (Number.isFinite(id)) void openReleaseDetail(id, null);
+    const platBtn = target.closest<HTMLButtonElement>("[data-cal-plat]");
+    if (platBtn) {
+      calPlatFilter = platBtn.dataset.calPlat ?? "all";
+      renderCalendarShell();
+      return;
+    }
+
+    const actionBtn = target.closest<HTMLButtonElement>("[data-cal-action]");
+    if (!actionBtn) return;
+
+    const action = actionBtn.dataset.calAction;
+    if (action === "prev") {
+      calMonth--;
+      if (calMonth < 0) {
+        calMonth = 11;
+        calYear--;
+      }
+      void loadMonthReleases(false);
+    } else if (action === "next") {
+      calMonth++;
+      if (calMonth > 11) {
+        calMonth = 0;
+        calYear++;
+      }
+      void loadMonthReleases(false);
+    } else if (action === "today") {
+      const now = new Date();
+      calYear = now.getFullYear();
+      calMonth = now.getMonth();
+      void loadMonthReleases(false);
+    } else if (action === "retry") {
+      void loadMonthReleases(true);
+    } else if (action === "open-auth") {
+      openAuthModal("login");
     }
   });
 
-  store.subscribe(() => {
-    const state = store.getState();
+  store.subscribe((state) => {
     const userId = state.user?.id ?? null;
-    const authChanged = userId !== lastObservedUserId;
-    const igdbBecameReady = state.igdbConfigured && !lastObservedIgdbConfigured;
+    const authOrConfigChanged =
+      userId !== lastObservedUserId ||
+      state.igdbConfigured !== lastObservedIgdbConfigured;
     lastObservedUserId = userId;
     lastObservedIgdbConfigured = state.igdbConfigured;
 
-    if (authChanged) {
+    if (authOrConfigChanged) {
       loadedMonthKey = null;
+      calError = null;
+      calRequiresAuth = false;
     }
 
     if (state.route === "calendar") {
-      if ((igdbBecameReady || (authChanged && userId !== null)) && state.igdbConfigured) {
+      if (authOrConfigChanged) {
         void loadMonthReleases(true);
       } else {
-        renderCalendarView();
-      }
-      if (dayDialog?.open && activeDayNumber !== null) {
-        renderDayDialogContent(activeDayNumber);
-      }
-      if (gameDialog?.open && activeReleaseId !== null) {
-        const r = calReleases.find((x) => x.id === activeReleaseId);
-        if (r) {
-          renderReleaseDetailContent(r);
-          renderLoadedScreenshotsIntoModal();
-        }
+        renderCalendarShell();
       }
     }
   });

@@ -4,15 +4,27 @@ import {
   gameCreateSchema,
   gameUpdateSchema,
   igdbRequestSchema,
+  isSafeHttpsUrl,
   isSafeHttpUrl,
+  isValidIsoDate,
   listCreateSchema,
   listEntryInputSchema,
+  playthroughSchema,
   sanitizeImportedGame,
   sanitizeImportedList,
 } from "../netlify/lib/validation.mts";
 
 describe("backend netlify/lib/validation.mts", () => {
-  it("validates gameCreateSchema and rejects inverted date ranges or unsafe URLs", () => {
+  it("validates real calendar ISO dates and rejects impossible dates", () => {
+    expect(isValidIsoDate("2024-02-29")).toBe(true); // leap year
+    expect(isValidIsoDate("2025-02-29")).toBe(false); // non-leap year
+    expect(isValidIsoDate("2026-02-31")).toBe(false);
+    expect(isValidIsoDate("2026-04-31")).toBe(false);
+    expect(isValidIsoDate("2026-13-01")).toBe(false);
+    expect(isValidIsoDate("2026-01-01")).toBe(true);
+  });
+
+  it("validates gameCreateSchema, requires https:// for coverUrl, and rejects bad dates", () => {
     const ok = gameCreateSchema.safeParse({
       title: "Hades II",
       platform: "PC",
@@ -23,30 +35,106 @@ describe("backend netlify/lib/validation.mts", () => {
       dateEnd: "2025-02-01",
       coverUrl: "https://images.igdb.com/cover.jpg",
       tags: ["Roguelike", "roguelike", "Ação", "acao"],
+      playthroughs: [
+        {
+          id: "pt-1",
+          platform: "PC",
+          status: "completed",
+          hours: 20,
+          dateStart: "2025-01-01",
+          dateEnd: "2025-02-01",
+          createdAt: "2025-01-01T10:00:00.000Z",
+        },
+      ],
     });
     expect(ok.success).toBe(true);
     if (ok.success) {
       expect(ok.data.tags).toEqual(["Roguelike", "Ação"]);
+      expect(ok.data.playthroughs).toHaveLength(1);
     }
 
-    const inverted = gameCreateSchema.safeParse({
-      title: "Bad Dates",
-      dateStart: "2025-05-01",
-      dateEnd: "2025-04-01",
-    });
-    expect(inverted.success).toBe(false);
+    expect(
+      gameCreateSchema.safeParse({
+        title: "Impossible Date",
+        dateStart: "2026-02-31",
+      }).success,
+    ).toBe(false);
 
-    const xssUrl = gameCreateSchema.safeParse({
-      title: "XSS",
-      coverUrl: "javascript:alert(1)",
-    });
-    expect(xssUrl.success).toBe(false);
+    expect(
+      gameCreateSchema.safeParse({
+        title: "Bad Dates",
+        dateStart: "2025-05-01",
+        dateEnd: "2025-04-01",
+      }).success,
+    ).toBe(false);
 
-    const negHours = gameUpdateSchema.safeParse({ hours: -5 });
-    expect(negHours.success).toBe(false);
+    expect(
+      gameCreateSchema.safeParse({
+        title: "Insecure Cover",
+        coverUrl: "http://example.com/cover.jpg",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      gameCreateSchema.safeParse({
+        title: "XSS",
+        coverUrl: "javascript:alert(1)",
+      }).success,
+    ).toBe(false);
+
+    expect(gameUpdateSchema.safeParse({ hours: -5 }).success).toBe(false);
   });
 
-  it("validates dual-source list entries (library gameId and IGDB igdbId)", () => {
+  it("allows explicitly clearing optional fields via null / empty string / empty array on PATCH", () => {
+    const clearPatch = gameUpdateSchema.safeParse({
+      notes: null,
+      tags: null,
+      dateStart: null,
+      dateEnd: "",
+      coverUrl: null,
+      igdb: null,
+      playthroughs: null,
+    });
+    expect(clearPatch.success).toBe(true);
+    if (clearPatch.success) {
+      expect(clearPatch.data.notes).toBeNull();
+      expect(clearPatch.data.tags).toBeNull();
+      expect(clearPatch.data.dateStart).toBeNull();
+      expect(clearPatch.data.dateEnd).toBeNull();
+      expect(clearPatch.data.coverUrl).toBeNull();
+      expect(clearPatch.data.igdb).toBeNull();
+      expect(clearPatch.data.playthroughs).toBeNull();
+    }
+
+    const emptyArrays = gameUpdateSchema.safeParse({
+      tags: [],
+      playthroughs: [],
+    });
+    expect(emptyArrays.success).toBe(true);
+  });
+
+  it("validates playthroughSchema ranges and calendar dates", () => {
+    expect(
+      playthroughSchema.safeParse({
+        id: "p1",
+        platform: "Switch",
+        status: "completed",
+        hours: 45,
+        dateStart: "2024-02-29",
+        dateEnd: "2024-03-10",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      playthroughSchema.safeParse({
+        id: "p2",
+        dateStart: "2025-05-10",
+        dateEnd: "2025-05-01",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates dual-source list entries and aligned list limits (80 / 240)", () => {
     const libEntry = listEntryInputSchema.safeParse({
       source: "library",
       gameId: "abc-123",
@@ -69,23 +157,42 @@ describe("backend netlify/lib/validation.mts", () => {
       expect(igdbEntry.data.source).toBe("igdb");
     }
 
-    const invalid = listEntryInputSchema.safeParse({ source: "library" });
-    expect(invalid.success).toBe(false);
+    expect(listEntryInputSchema.safeParse({ source: "library" }).success).toBe(false);
 
-    const list = listCreateSchema.safeParse({
-      name: "Favoritos",
-      color: "#00FF94",
+    const longValidList = listCreateSchema.safeParse({
+      name: "A".repeat(80),
+      description: "B".repeat(240),
+      color: "#10B981",
     });
-    expect(list.success).toBe(true);
+    expect(longValidList.success).toBe(true);
+
+    expect(listCreateSchema.safeParse({ name: "A".repeat(81) }).success).toBe(false);
+    expect(
+      listCreateSchema.safeParse({ name: "Ok", description: "B".repeat(241) }).success,
+    ).toBe(false);
   });
 
-  it("validates igdbRequestSchema discriminated union", () => {
+  it("validates igdbRequestSchema including details and batchRefresh", () => {
     expect(igdbRequestSchema.safeParse({ action: "status" }).success).toBe(true);
     expect(
       igdbRequestSchema.safeParse({ action: "search", query: "Zelda" }).success,
     ).toBe(true);
     expect(
       igdbRequestSchema.safeParse({ action: "search", query: "a" }).success,
+    ).toBe(false);
+    expect(
+      igdbRequestSchema.safeParse({ action: "details", igdbId: 119133 }).success,
+    ).toBe(true);
+    const batch = igdbRequestSchema.safeParse({
+      action: "batchRefresh",
+      igdbIds: [10, 20, 10],
+    });
+    expect(batch.success).toBe(true);
+    if (batch.success && batch.data.action === "batchRefresh") {
+      expect(batch.data.igdbIds).toEqual([10, 20]);
+    }
+    expect(
+      igdbRequestSchema.safeParse({ action: "batchRefresh", igdbIds: [] }).success,
     ).toBe(false);
     expect(
       igdbRequestSchema.safeParse({ action: "releases", year: 2025, month: 11 })
@@ -99,6 +206,7 @@ describe("backend netlify/lib/validation.mts", () => {
 
   it("sanitizes imported legacy games & lists without crashing on dirty data", () => {
     expect(isSafeHttpUrl("https://ok.com/a.jpg")).toBe(true);
+    expect(isSafeHttpsUrl("http://ok.com/a.jpg")).toBe(false);
     expect(isSafeHttpUrl("javascript:alert(1)")).toBe(false);
     expect(dedupeTags(["Ação", "acao", "  RPG  "])).toEqual(["Ação", "RPG"]);
 
@@ -107,16 +215,27 @@ describe("backend netlify/lib/validation.mts", () => {
       status: "bogus",
       hours: -50,
       rating: 10,
-      coverUrl: "javascript:evil()",
-      dateStart: "2025-06-01",
+      coverUrl: "http://insecure.example/a.jpg",
+      dateStart: "2026-02-31",
       dateEnd: "2025-05-01",
+      igdb: {
+        id: 119133,
+        name: "Elden Ring",
+        cover_url: "https://images.igdb.com/igdb/image/upload/t_cover_big/co4jni.jpg",
+      },
+      playthroughs: [
+        { id: "r1", platform: "PS5", status: "completed", hours: 50, dateStart: "2025-01-01", dateEnd: "2025-02-01" },
+      ],
     });
     expect(g).not.toBeNull();
     expect(g?.status).toBe("playing");
     expect(g?.hours).toBe(0);
     expect(g?.rating).toBe(5);
     expect(g?.coverUrl).toBeUndefined();
-    expect(g?.dateEnd).toBeUndefined();
+    expect(g?.dateStart).toBeUndefined();
+    expect(g?.dateEnd).toBe("2025-05-01");
+    expect(g?.igdb?.coverImageId).toBe("co4jni");
+    expect(g?.playthroughs).toHaveLength(1);
 
     const list = sanitizeImportedList({
       id: "l1",
@@ -124,7 +243,7 @@ describe("backend netlify/lib/validation.mts", () => {
       color: "invalid",
       entries: [{ igdbId: 42, igdbData: { name: "Doom", cover_url: "javascript:x" } }],
     });
-    expect(list?.color).toBe("#00FF94");
+    expect(list?.color).toBe("#10B981");
     expect(list?.entries[0].entryKey).toBe("igdb:42");
     expect(list?.entries[0].coverUrl).toBeNull();
   });

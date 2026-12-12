@@ -1,11 +1,26 @@
+import { openAuthModal } from "../components/authModal";
 import { openConfirm } from "../components/confirmModal";
 import { closeDialog, ensureDialogMount, openDialog } from "../components/dialog";
 import { openDetailModal } from "../components/detailModal";
 import { openAddGameModal } from "../components/gameModal";
-import { LIST_COLORS, STATUS } from "../config/constants";
-import { createAbortableController, searchGames } from "../services/igdb";
+import {
+  getDeterministicCoverGradient,
+  LIST_COLORS,
+  STATUS,
+} from "../config/constants";
+import {
+  createAbortableController,
+  igdbImageUrl,
+  searchGamesResult,
+} from "../services/igdb";
 import { store } from "../state/store";
-import type { Game, GameList, IgdbGame, ListEntry } from "../types/models";
+import type {
+  Game,
+  GameList,
+  IgdbErrorKind,
+  IgdbGame,
+  ListEntry,
+} from "../types/models";
 import { debounce } from "../utils/dom";
 import { icon } from "../utils/icons";
 import { esc, safeHexColor, safeInitial, safeUrl } from "../utils/sanitize";
@@ -26,7 +41,13 @@ let pickerQuery = "";
 let pickerIgdbResults = new Map<number, IgdbGame>();
 let pickerIgdbLoading = false;
 let pickerIgdbError: string | null = null;
+let pickerIgdbErrorKind: IgdbErrorKind | null = null;
 const pickerSearchController = createAbortableController();
+
+// IGDB-only Entry Preview dialog state
+let previewDialog: HTMLDialogElement | null = null;
+let previewListId: string | null = null;
+let previewEntryKey: string | null = null;
 
 function resolveLibraryGameForEntry(entry: ListEntry, games: Game[]): Game | undefined {
   if (entry.gameId) {
@@ -39,19 +60,48 @@ function resolveLibraryGameForEntry(entry: ListEntry, games: Game[]): Game | und
   return undefined;
 }
 
+function resolveCover(
+  libGame: Game | undefined,
+  entry: ListEntry,
+  igdb: IgdbGame | undefined,
+  size: "cover_small" | "cover_big_2x" = "cover_big_2x",
+): string | null {
+  const manual = safeUrl(libGame?.coverUrl);
+  if (manual) return manual;
+  const imgId = libGame?.igdb?.coverImageId ?? igdb?.coverImageId;
+  if (imgId) return igdbImageUrl(imgId, size);
+  return safeUrl(
+    libGame?.igdb?.cover_url || entry.coverUrl || igdb?.cover_url,
+  );
+}
+
 function getEntryDisplay(entry: ListEntry, games: Game[]) {
   const libGame = resolveLibraryGameForEntry(entry, games);
   const igdb = entry.igdbData ?? libGame?.igdb;
   const title = libGame?.title || entry.title || igdb?.name || "Jogo desconhecido";
-  const cover = safeUrl(
-    libGame?.coverUrl || libGame?.igdb?.cover_url || entry.coverUrl || igdb?.cover_url,
-  );
+  const cover = resolveCover(libGame, entry, igdb, "cover_big_2x");
   return { libGame, igdb, title, cover };
+}
+
+function gameTypeBadgeClass(gameType?: string | null): string {
+  const t = (gameType ?? "").toLowerCase();
+  if (!t || t === "jogo base") return "game-type-badge game-type-badge--base";
+  if (t.includes("dlc") || t.includes("expans")) return "game-type-badge game-type-badge--dlc";
+  if (t.includes("remake") || t.includes("remaster")) return "game-type-badge game-type-badge--remake";
+  if (t.includes("edi") || t.includes("bundle") || t.includes("pack")) return "game-type-badge game-type-badge--edition";
+  if (t.includes("mod")) return "game-type-badge game-type-badge--mod";
+  return "game-type-badge";
+}
+
+function renderStatusBadge(game: Game): string {
+  const s = STATUS[game.status];
+  return `<span class="status-badge ${s.className}" data-status="${game.status}"><span class="badge-dot" aria-hidden="true"></span>${esc(s.label)}</span>`;
 }
 
 function renderListsGrid(lists: GameList[], games: Game[]): string {
   const state = store.getState();
-  const hasSearch = state.filters.search.trim().length > 0;
+  const searchVal = store.getRouteSearch("lists").trim();
+  const hasSearch = searchVal.length > 0;
 
   let bodyHtml = "";
   if (state.lists.length === 0) {
@@ -70,7 +120,7 @@ function renderListsGrid(lists: GameList[], games: Game[]): string {
       <div class="empty-state">
         <div class="empty-state-icon" aria-hidden="true">${icon("search", "", 26)}</div>
         <h2>Nenhuma lista encontrada</h2>
-        <p>Nenhuma lista corresponde à busca "${esc(state.filters.search.trim())}".</p>
+        <p>Nenhuma lista corresponde à busca "${esc(searchVal)}".</p>
         <button type="button" class="btn-primary" data-list-action="clear-search">
           ${icon("close", "", 15)} Limpar busca
         </button>
@@ -90,7 +140,8 @@ function renderListsGrid(lists: GameList[], games: Game[]): string {
                 if (cover) {
                   return `<div class="list-card-cover"><img src="${esc(cover)}" alt="" loading="lazy" decoding="async" /></div>`;
                 }
-                return `<div class="list-card-cover" aria-hidden="true">${esc(safeInitial(title))}</div>`;
+                const grad = getDeterministicCoverGradient(title);
+                return `<div class="list-card-cover" style="background:${grad.bg};color:#fff" aria-hidden="true">${esc(safeInitial(title))}</div>`;
               })
               .join("");
             const extra =
@@ -144,7 +195,7 @@ function renderListsGrid(lists: GameList[], games: Game[]): string {
 function renderListDetail(list: GameList, games: Game[]): string {
   const color = safeHexColor(list.color, LIST_COLORS[0]);
   const entries = list.entries ?? [];
-  const search = store.getState().filters.search.trim().toLowerCase();
+  const search = store.getRouteSearch("lists").trim().toLowerCase();
 
   const filteredEntries = search
     ? entries.filter((entry) => {
@@ -178,7 +229,7 @@ function renderListDetail(list: GameList, games: Game[]): string {
       <div class="empty-state">
         <div class="empty-state-icon" aria-hidden="true">${icon("search", "", 26)}</div>
         <h2>Nenhum jogo encontrado nesta lista</h2>
-        <p>Nenhum item corresponde à busca "${esc(store.getState().filters.search.trim())}".</p>
+        <p>Nenhum item corresponde à busca "${esc(store.getRouteSearch("lists").trim())}".</p>
         <button type="button" class="btn-primary" data-list-action="clear-search">
           ${icon("close", "", 15)} Limpar busca
         </button>
@@ -190,22 +241,23 @@ function renderListDetail(list: GameList, games: Game[]): string {
         ${filteredEntries
           .map((entry) => {
             const { libGame, igdb, title, cover } = getEntryDisplay(entry, games);
+            const grad = getDeterministicCoverGradient(title);
             const year = igdb?.year ? `<span>${igdb.year}</span>` : "";
             const platformText = libGame?.platform
               ? esc(libGame.platform)
               : (igdb?.platforms ?? []).slice(0, 2).map((p) => esc(p)).join(", ");
-            const score = igdb?.rating
-              ? `<span style="color:var(--yellow)">★ ${(igdb.rating / 20).toFixed(1)}</span>`
-              : libGame && libGame.rating > 0
+            const igdbScoreNum = igdb?.totalRating ?? igdb?.rating ?? igdb?.aggregatedRating ?? null;
+            const score =
+              libGame && libGame.rating > 0
                 ? `<span style="color:var(--yellow)">${"★".repeat(libGame.rating)}</span>`
-                : "";
-            const statusPill = libGame
-              ? `<span class="badge" style="background:${STATUS[libGame.status].bg};color:${STATUS[libGame.status].color};border:1px solid ${STATUS[libGame.status].border}">${esc(STATUS[libGame.status].label)}</span>`
-              : "";
+                : igdbScoreNum
+                  ? `<span style="color:var(--accent-bright);font-weight:700" class="tabular">IGDB ${Math.round(igdbScoreNum)}/100</span>`
+                  : "";
+            const statusPill = libGame ? renderStatusBadge(libGame) : "";
 
             return `
-              <article class="list-game-card">
-                <div class="list-game-card-cover">
+              <article class="list-game-card" style="position:relative">
+                <div class="list-game-card-cover" style="${cover ? "" : `background:${grad.bg}`}">
                   ${
                     cover
                       ? `<img src="${esc(cover)}" alt="Capa de ${esc(title)}" loading="lazy" decoding="async" />`
@@ -213,7 +265,17 @@ function renderListDetail(list: GameList, games: Game[]): string {
                   }
                 </div>
                 <div class="list-game-card-body">
-                  <div class="list-game-card-title" title="${esc(title)}">${esc(title)}</div>
+                  <button
+                    type="button"
+                    class="card-trigger list-game-card-title"
+                    ${
+                      libGame
+                        ? `data-list-action="open-lib-game" data-game-id="${esc(libGame.id)}"`
+                        : `data-list-action="preview-entry" data-list-id="${esc(list.id)}" data-entry-key="${esc(entry.entryKey)}"`
+                    }
+                    title="${esc(title)}"
+                    aria-label="Ver detalhes de ${esc(title)}"
+                  >${esc(title)}</button>
                   <div class="lp-result-meta">
                     ${year}
                     ${platformText ? `<span>${platformText}</span>` : ""}
@@ -306,6 +368,133 @@ export function renderListsView(): void {
 
   const filteredLists = store.getFilteredLists();
   container.innerHTML = renderListsGrid(filteredLists, state.games);
+}
+
+// ── IGDB-only Entry Preview Dialog ──────────────────────────────
+
+function getPreviewDialog(): HTMLDialogElement {
+  if (previewDialog) return previewDialog;
+  previewDialog = ensureDialogMount(
+    "list-entry-preview-dialog",
+    "gv-dialog gv-dialog--md",
+    "list-entry-preview-title",
+    "any",
+  );
+
+  previewDialog.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement;
+    if (target.closest("#lep-close")) {
+      if (previewDialog) closeDialog(previewDialog);
+      return;
+    }
+    if (target.closest("#lep-add-lib") && previewListId && previewEntryKey) {
+      const state = store.getState();
+      const list = state.lists.find((l) => l.id === previewListId);
+      const entry = list?.entries.find((en) => en.entryKey === previewEntryKey);
+      if (previewDialog) closeDialog(previewDialog);
+      if (entry) {
+        const { igdb, title } = getEntryDisplay(entry, state.games);
+        openAddGameModal({
+          title,
+          platform: igdb?.platforms?.[0] ?? "",
+          status: "wishlist",
+          igdb: igdb ?? null,
+        });
+      }
+    }
+  });
+
+  previewDialog.addEventListener("close", () => {
+    previewListId = null;
+    previewEntryKey = null;
+  });
+
+  return previewDialog;
+}
+
+function openEntryPreviewDialog(listId: string, entryKey: string): void {
+  const state = store.getState();
+  const list = state.lists.find((l) => l.id === listId);
+  const entry = list?.entries.find((en) => en.entryKey === entryKey);
+  if (!list || !entry) return;
+
+  const { libGame, igdb, title, cover } = getEntryDisplay(entry, state.games);
+  if (libGame) {
+    openDetailModal(libGame.id);
+    return;
+  }
+
+  previewListId = listId;
+  previewEntryKey = entryKey;
+  const dlg = getPreviewDialog();
+  const grad = getDeterministicCoverGradient(title);
+  const score = igdb?.totalRating ?? igdb?.rating ?? igdb?.aggregatedRating ?? null;
+  const sub = [igdb?.developer, igdb?.year].filter(Boolean).join(" · ");
+
+  dlg.innerHTML = `
+    <div class="detail-hero">
+      <div class="hero-bg" style="${cover ? `background-image:url('${esc(cover)}')` : `background:${grad.bg}`}"></div>
+      <div class="hero-content">
+        ${
+          cover
+            ? `<img class="detail-cover-img" src="${esc(cover)}" alt="Capa de ${esc(title)}" />`
+            : `<div class="detail-cover-ph" style="background:${grad.bg}" aria-hidden="true">${esc(safeInitial(title))}</div>`
+        }
+        <div class="hero-text">
+          <h2 class="detail-game-title" id="list-entry-preview-title">${esc(title)}</h2>
+          ${sub ? `<div class="detail-game-sub">${esc(sub)}</div>` : ""}
+          ${
+            igdb?.genres?.length
+              ? `<div class="detail-genres">${igdb.genres.map((g) => `<span class="d-genre">${esc(g)}</span>`).join("")}</div>`
+              : ""
+          }
+        </div>
+      </div>
+      <button type="button" class="modal-close detail-close-abs" id="lep-close" aria-label="Fechar prévia">
+        ${icon("close", "", 17)}
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <button type="button" class="btn-primary" id="lep-add-lib">
+        ${icon("plus", "", 16)} Adicionar à Biblioteca
+      </button>
+
+      ${
+        score
+          ? `<div class="igdb-rating-bar">
+              <div>
+                <div class="igdb-score-num">${Math.round(score)}</div>
+                <div class="igdb-score-label">IGDB Score</div>
+              </div>
+              <div class="igdb-bar-track" aria-hidden="true">
+                <div class="igdb-bar-fill" style="width:${Math.max(0, Math.min(100, Math.round(score)))}%"></div>
+              </div>
+            </div>`
+          : ""
+      }
+
+      ${
+        igdb?.summary
+          ? `<div>
+              <div class="d-section-label">Sobre o Jogo</div>
+              <p class="detail-summary">${esc(igdb.summary)}</p>
+            </div>`
+          : ""
+      }
+
+      ${
+        igdb?.platforms?.length
+          ? `<div class="d-info-card">
+              <div class="d-info-lbl">Plataformas</div>
+              <div class="d-info-val">${esc(igdb.platforms.join(", "))}</div>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+
+  openDialog(dlg, "#lep-close");
 }
 
 // ── List Editor Dialog ──────────────────────────────────────────
@@ -465,6 +654,12 @@ function renderPickerResults(): void {
   const resultsHost = pickerDialog.querySelector<HTMLElement>("#lp-results-list");
   if (!resultsHost) return;
 
+  resultsHost.id = "lp-results-list";
+  resultsHost.setAttribute(
+    "aria-labelledby",
+    pickerTab === "library" ? "lp-tab-library" : "lp-tab-igdb",
+  );
+
   const state = store.getState();
   const list = state.lists.find((l) => l.id === pickerListId);
   if (!list) return;
@@ -476,7 +671,8 @@ function renderPickerResults(): void {
       return (
         g.title.toLowerCase().includes(q) ||
         g.platform.toLowerCase().includes(q) ||
-        (g.tags ?? []).some((t) => t.toLowerCase().includes(q))
+        (g.tags ?? []).some((t) => t.toLowerCase().includes(q)) ||
+        (g.igdb?.genres ?? []).some((gn) => gn.toLowerCase().includes(q))
       );
     });
 
@@ -492,12 +688,16 @@ function renderPickerResults(): void {
 
     resultsHost.innerHTML = matches
       .map((g) => {
-        const cover = safeUrl(g.coverUrl || g.igdb?.cover_url);
+        const cover =
+          safeUrl(g.coverUrl) ||
+          (g.igdb?.coverImageId
+            ? igdbImageUrl(g.igdb.coverImageId, "cover_small")
+            : safeUrl(g.igdb?.cover_url));
+        const grad = getDeterministicCoverGradient(g.id || g.title);
         const inList = store.isGameInList(list.id, g.id, g.igdb?.id);
-        const statusInfo = STATUS[g.status];
         return `
           <div class="lp-result-card">
-            <div class="lp-result-cover">
+            <div class="lp-result-cover" style="${cover ? "" : `background:${grad.bg};color:#fff`}">
               ${
                 cover
                   ? `<img src="${esc(cover)}" alt="" loading="lazy" />`
@@ -508,7 +708,7 @@ function renderPickerResults(): void {
               <div class="lp-result-title">${esc(g.title)}</div>
               <div class="lp-result-meta">
                 ${g.platform ? `<span>${esc(g.platform)}</span>` : ""}
-                <span style="color:${statusInfo.color}">${esc(statusInfo.label)}</span>
+                ${renderStatusBadge(g)}
                 ${g.rating > 0 ? `<span style="color:var(--yellow)">${"★".repeat(g.rating)}</span>` : ""}
               </div>
               <div class="lp-result-actions">
@@ -559,6 +759,23 @@ function renderPickerResults(): void {
     return;
   }
 
+  if (pickerIgdbErrorKind === "auth_required") {
+    resultsHost.innerHTML = `
+      <div class="inline-banner inline-banner--info" style="flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;gap:8px">
+          ${icon("user", "", 16)}
+          <strong>Faça login para buscar no catálogo IGDB</strong>
+        </div>
+        <p style="margin:0;font-weight:400">${esc(pickerIgdbError || "Entre na sua conta para pesquisar jogos no IGDB.")}</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn-primary btn-sm" data-picker-auth="true">Entrar na conta</button>
+          <button type="button" class="btn-ghost btn-sm" data-picker-switch="library">Usar Minha Biblioteca</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
   if (pickerIgdbError) {
     resultsHost.innerHTML = `<div class="inline-banner inline-banner--error">${icon("alert", "", 16)}<span>${esc(pickerIgdbError)}</span></div>`;
     return;
@@ -577,16 +794,20 @@ function renderPickerResults(): void {
 
   resultsHost.innerHTML = results
     .map((r) => {
-      const cover = safeUrl(r.cover_url);
-      const inList = store.isEntryInList(list.id, `igdb:${r.id}`);
-      const inLib = state.games.some((g) => g.igdb?.id === r.id);
+      const cover = r.coverImageId
+        ? igdbImageUrl(r.coverImageId, "cover_small")
+        : safeUrl(r.cover_url);
+      const grad = getDeterministicCoverGradient(r.name);
+      const libMatch = store.findGameByIgdbId(r.id);
+      const inList = store.isGameInList(list.id, libMatch?.id, r.id);
       const platforms = (r.platforms ?? []).slice(0, 3).join(", ");
       const genres = (r.genres ?? []).slice(0, 2).join(", ");
-      const score = r.rating ? `★ ${(r.rating / 20).toFixed(1)}` : "";
+      const scoreVal = r.totalRating ?? r.rating ?? r.aggregatedRating ?? null;
+      const score = scoreVal ? `IGDB ${Math.round(scoreVal)}/100` : "";
 
       return `
         <div class="lp-result-card">
-          <div class="lp-result-cover">
+          <div class="lp-result-cover" style="${cover ? "" : `background:${grad.bg};color:#fff`}">
             ${
               cover
                 ? `<img src="${esc(cover)}" alt="" loading="lazy" />`
@@ -594,12 +815,15 @@ function renderPickerResults(): void {
             }
           </div>
           <div class="lp-result-body">
-            <div class="lp-result-title">${esc(r.name)}</div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="lp-result-title">${esc(r.name)}</span>
+              ${r.gameType ? `<span class="${gameTypeBadgeClass(r.gameType)}">${esc(r.gameType)}</span>` : ""}
+            </div>
             <div class="lp-result-meta">
               ${r.year ? `<span>${r.year}</span>` : ""}
               ${platforms ? `<span>${esc(platforms)}</span>` : ""}
               ${genres ? `<span>${esc(genres)}</span>` : ""}
-              ${score ? `<span style="color:var(--yellow)">${esc(score)}</span>` : ""}
+              ${score ? `<span style="color:var(--accent-bright);font-weight:700" class="tabular">${esc(score)}</span>` : ""}
             </div>
             <div class="lp-result-actions">
               <button
@@ -612,7 +836,7 @@ function renderPickerResults(): void {
                 ${inList ? "Na lista" : "Adicionar à lista"}
               </button>
               ${
-                inLib
+                libMatch
                   ? `<span class="lp-in-list-badge">${icon("check", "", 12)} Na biblioteca</span>`
                   : ""
               }
@@ -629,6 +853,8 @@ const runDebouncedIgdbSearch = debounce(async (query: string) => {
   const trimmed = query.trim();
   if (trimmed.length < 2) {
     pickerIgdbLoading = false;
+    pickerIgdbError = null;
+    pickerIgdbErrorKind = null;
     pickerIgdbResults.clear();
     renderPickerResults();
     return;
@@ -637,20 +863,23 @@ const runDebouncedIgdbSearch = debounce(async (query: string) => {
   const signal = pickerSearchController.next();
   pickerIgdbLoading = true;
   pickerIgdbError = null;
+  pickerIgdbErrorKind = null;
   renderPickerResults();
 
-  try {
-    const list = await searchGames(trimmed, signal, 12);
-    if (signal.aborted) return;
-    pickerIgdbResults = new Map(list.map((g) => [g.id, g]));
-    pickerIgdbLoading = false;
+  const res = await searchGamesResult(trimmed, signal, 12);
+  if (signal.aborted) return;
+
+  pickerIgdbLoading = false;
+  if (!res.ok) {
+    pickerIgdbErrorKind = res.errorKind;
+    pickerIgdbError = res.message;
+    pickerIgdbResults.clear();
     renderPickerResults();
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") return;
-    pickerIgdbLoading = false;
-    pickerIgdbError = "Erro ao buscar jogos no IGDB.";
-    renderPickerResults();
+    return;
   }
+
+  pickerIgdbResults = new Map(res.data.map((g) => [g.id, g]));
+  renderPickerResults();
 }, 350);
 
 function updatePickerTabUi(): void {
@@ -718,6 +947,12 @@ function getPickerDialog(): HTMLDialogElement {
       target.closest("#game-picker-done")
     ) {
       if (pickerDialog) closeDialog(pickerDialog);
+      return;
+    }
+
+    if (target.closest("[data-picker-auth]")) {
+      if (pickerDialog) closeDialog(pickerDialog);
+      openAuthModal("login");
       return;
     }
 
@@ -790,6 +1025,7 @@ function getPickerDialog(): HTMLDialogElement {
     pickerIgdbResults.clear();
     pickerIgdbLoading = false;
     pickerIgdbError = null;
+    pickerIgdbErrorKind = null;
   });
 
   return pickerDialog;
@@ -805,6 +1041,7 @@ function openGamePicker(listId: string): void {
   pickerIgdbResults.clear();
   pickerIgdbLoading = false;
   pickerIgdbError = null;
+  pickerIgdbErrorKind = null;
 
   const dlg = getPickerDialog();
   dlg.innerHTML = `
@@ -821,34 +1058,43 @@ function openGamePicker(listId: string): void {
       <div class="picker-tabs" role="tablist" aria-label="Origem dos jogos">
         <button
           type="button"
-          class="picker-tab"
           role="tab"
+          id="lp-tab-library"
+          class="picker-tab"
           data-picker-tab="library"
           aria-selected="true"
+          aria-controls="lp-results-list"
           tabindex="0"
         >Minha Biblioteca</button>
         <button
           type="button"
-          class="picker-tab"
           role="tab"
+          id="lp-tab-igdb"
+          class="picker-tab"
           data-picker-tab="igdb"
           aria-selected="false"
+          aria-controls="lp-results-list"
           tabindex="-1"
         >Buscar no IGDB</button>
       </div>
 
       <div class="form-field">
-        <label for="game-picker-search" class="sr-only">Buscar jogo</label>
+        <label for="game-picker-search" class="sr-only">Buscar jogos</label>
         <input
           type="search"
           id="game-picker-search"
           class="form-input"
-          autocomplete="off"
           placeholder="Filtrar jogos da sua biblioteca..."
+          autocomplete="off"
         />
       </div>
 
-      <div class="lp-results-list" id="lp-results-list"></div>
+      <div
+        class="lp-results-list"
+        id="lp-results-list"
+        role="tabpanel"
+        aria-labelledby="lp-tab-library"
+      ></div>
     </div>
     <div class="modal-footer">
       <button type="button" class="btn-primary" id="game-picker-done">Concluir</button>
@@ -859,7 +1105,7 @@ function openGamePicker(listId: string): void {
   openDialog(dlg, "#game-picker-search");
 }
 
-// ── Event Delegation & Initialization ───────────────────────────
+// ── Public Lifecycle ────────────────────────────────────────────
 
 export function initListsView(): void {
   if (initialized) return;
@@ -870,79 +1116,79 @@ export function initListsView(): void {
 
   container.addEventListener("click", async (e) => {
     const target = e.target as HTMLElement;
-    const btn = target.closest<HTMLButtonElement>("[data-list-action]");
-    if (!btn) return;
+    const actionEl = target.closest<HTMLElement>("[data-list-action]");
+    if (!actionEl) return;
 
-    const action = btn.dataset.listAction;
-    const listId = btn.dataset.listId ?? store.getState().currentListId ?? "";
+    const action = actionEl.dataset.listAction;
+    const listId = actionEl.dataset.listId ?? "";
+    const entryKey = actionEl.dataset.entryKey ?? "";
+    const gameId = actionEl.dataset.gameId ?? "";
 
     if (action === "new") {
       openListEditor(null);
+    } else if (action === "edit" && listId) {
+      openListEditor(listId);
     } else if (action === "open" && listId) {
       store.navigate("lists", listId);
     } else if (action === "back") {
       store.navigate("lists", null);
-    } else if (action === "edit" && listId) {
-      openListEditor(listId);
+    } else if (action === "clear-search") {
+      store.setSearch("", "lists");
+    } else if (action === "add-game" && listId) {
+      openGamePicker(listId);
+    } else if (action === "open-lib-game" && gameId) {
+      openDetailModal(gameId);
+    } else if (action === "preview-entry" && listId && entryKey) {
+      openEntryPreviewDialog(listId, entryKey);
+    } else if (action === "bridge-to-lib" && listId && entryKey) {
+      const state = store.getState();
+      const list = state.lists.find((l) => l.id === listId);
+      const entry = list?.entries.find((en) => en.entryKey === entryKey);
+      if (entry) {
+        const { igdb, title } = getEntryDisplay(entry, state.games);
+        openAddGameModal({
+          title,
+          platform: igdb?.platforms?.[0] ?? "",
+          status: "wishlist",
+          igdb: igdb ?? null,
+        });
+      }
+    } else if (action === "remove-entry" && listId && entryKey) {
+      try {
+        await store.removeEntryFromList(listId, entryKey);
+        showToast("Jogo removido da lista.", { tone: "info" });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Erro ao remover da lista.",
+          { tone: "error" },
+        );
+      }
     } else if (action === "delete" && listId) {
       const list = store.getState().lists.find((l) => l.id === listId);
       if (!list) return;
       const confirmed = await openConfirm({
         title: "Excluir lista?",
-        message: `Excluir "${list.name}"? Os jogos não serão removidos da sua biblioteca.`,
-        confirmLabel: "Excluir lista",
+        message: `Tem certeza que deseja excluir a lista "${list.name}"? Os jogos da sua biblioteca não serão removidos.`,
+        confirmLabel: "Excluir",
         cancelLabel: "Cancelar",
         tone: "danger",
       });
       if (!confirmed) return;
       try {
         await store.deleteList(listId);
-        showToast("Lista removida.", { tone: "info" });
+        showToast(`Lista "${list.name}" excluída.`, { tone: "info" });
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : "Erro ao excluir lista.",
           { tone: "error" },
         );
       }
-    } else if (action === "add-game" && listId) {
-      openGamePicker(listId);
-    } else if (action === "remove-entry" && listId) {
-      const entryKey = btn.dataset.entryKey;
-      if (!entryKey) return;
-      btn.disabled = true;
-      try {
-        await store.removeEntryFromList(listId, entryKey);
-        showToast("Jogo removido da lista.", { tone: "info" });
-      } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : "Erro ao remover item.",
-          { tone: "error" },
-        );
-      } finally {
-        btn.disabled = false;
-      }
-    } else if (action === "open-lib-game") {
-      const gameId = btn.dataset.gameId;
-      if (gameId) openDetailModal(gameId);
-    } else if (action === "bridge-to-lib" && listId) {
-      const entryKey = btn.dataset.entryKey;
-      const list = store.getState().lists.find((l) => l.id === listId);
-      const entry = list?.entries.find((en) => en.entryKey === entryKey);
-      if (!entry) return;
-      openAddGameModal({
-        title: entry.igdbData?.name || entry.title || "",
-        platform: entry.igdbData?.platforms?.[0] || "",
-        status: "wishlist",
-        igdb: entry.igdbData,
-      });
-    } else if (action === "clear-search") {
-      store.setSearch("");
     }
   });
 
   store.subscribe(() => {
     renderListsView();
-    if (pickerDialog?.open && pickerListId) {
+    if (pickerDialog?.open) {
       renderPickerResults();
     }
   });

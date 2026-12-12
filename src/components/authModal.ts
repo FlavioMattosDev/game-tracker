@@ -11,6 +11,7 @@ let dialogEl: HTMLDialogElement | null = null;
 let mode: AuthModalMode = "login";
 let inviteToken: string | null = null;
 let submitting = false;
+let preservedEmail = "";
 
 function getDialog(): HTMLDialogElement {
   if (dialogEl) return dialogEl;
@@ -20,7 +21,9 @@ function getDialog(): HTMLDialogElement {
     "auth-dialog-title",
     "any",
   );
-  renderDialog();
+  dialogEl.addEventListener("close", () => {
+    preservedEmail = "";
+  });
   return dialogEl;
 }
 
@@ -40,8 +43,15 @@ function setBanner(
   box.innerHTML = `${icon(tone === "ok" ? "check-circle" : tone === "info" ? "info" : "alert", "", 16)}<span>${esc(text)}</span>`;
 }
 
-function renderDialog(): void {
+function renderDialog(focusSelector?: string): void {
   if (!dialogEl) return;
+
+  // Preserve typed email before re-rendering when switching modes/tabs
+  const existingEmail = dialogEl.querySelector<HTMLInputElement>("#auth-email")?.value;
+  if (typeof existingEmail === "string") {
+    preservedEmail = existingEmail;
+  }
+
   const settings = authService.getCachedIdentitySettings();
   const allowSignup = settings ? !settings.disableSignup : true;
   const oauthProviders: authService.AuthProvider[] = [
@@ -78,10 +88,10 @@ function renderDialog(): void {
 
   dialogEl.innerHTML = `
     <div class="modal-header">
-      <h1 class="modal-title" id="auth-dialog-title">
+      <h2 class="modal-title" id="auth-dialog-title">
         ${icon("user", "", 20)}
-        ${esc(titleText[mode])}
-      </h1>
+        <span>${esc(titleText[mode])}</span>
+      </h2>
       <button type="button" class="modal-close" id="auth-close-btn" aria-label="Fechar janela de conta">
         ${icon("close", "", 17)}
       </button>
@@ -91,8 +101,8 @@ function renderDialog(): void {
       ${
         showModeTabs
           ? `<div class="auth-tabs" role="tablist" aria-label="Tipo de acesso">
-              <button type="button" role="tab" class="auth-tab" data-auth-tab="login" aria-selected="${mode === "login"}">Entrar</button>
-              <button type="button" role="tab" class="auth-tab" data-auth-tab="signup" aria-selected="${mode === "signup"}" ${allowSignup ? "" : "disabled title='Cadastro apenas por convite'"}>Criar Conta</button>
+              <button type="button" role="tab" class="auth-tab" data-auth-tab="login" aria-selected="${mode === "login"}" tabindex="${mode === "login" ? "0" : "-1"}">Entrar</button>
+              <button type="button" role="tab" class="auth-tab" data-auth-tab="signup" aria-selected="${mode === "signup"}" tabindex="${mode === "signup" ? "0" : "-1"}" ${allowSignup ? "" : "disabled title='Cadastro apenas por convite'"}>Criar Conta</button>
             </div>`
           : ""
       }
@@ -121,7 +131,7 @@ function renderDialog(): void {
         showEmail
           ? `<div class="form-field">
               <label for="auth-email">E-mail <span class="req-mark" aria-hidden="true">*</span></label>
-              <input id="auth-email" name="email" type="email" inputmode="email" class="form-input" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required placeholder="voce@exemplo.com" />
+              <input id="auth-email" name="email" type="email" inputmode="email" class="form-input" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required placeholder="voce@exemplo.com" value="${esc(preservedEmail)}" />
               <span class="field-error" id="auth-email-err"></span>
             </div>`
           : ""
@@ -188,6 +198,11 @@ function renderDialog(): void {
   `;
 
   bindEvents();
+
+  if (focusSelector) {
+    const el = dialogEl.querySelector<HTMLElement>(focusSelector);
+    el?.focus();
+  }
 }
 
 function bindEvents(): void {
@@ -202,19 +217,33 @@ function bindEvents(): void {
       const next = btn.dataset.authTab as AuthModalMode;
       if (next && next !== mode) {
         mode = next;
-        renderDialog();
+        renderDialog(`[data-auth-tab="${next}"]`);
+      }
+    });
+
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const next: AuthModalMode = mode === "login" ? "signup" : "login";
+        const targetTab = dialogEl?.querySelector<HTMLButtonElement>(
+          `[data-auth-tab="${next}"]`,
+        );
+        if (targetTab && !targetTab.disabled) {
+          mode = next;
+          renderDialog(`[data-auth-tab="${next}"]`);
+        }
       }
     });
   });
 
   dialogEl.querySelector("#auth-forgot-btn")?.addEventListener("click", () => {
     mode = "recovery";
-    renderDialog();
+    renderDialog("#auth-email");
   });
 
   dialogEl.querySelector("#auth-back-login")?.addEventListener("click", () => {
     mode = "login";
-    renderDialog();
+    renderDialog("#auth-email");
   });
 
   dialogEl.querySelector("#auth-pw-toggle")?.addEventListener("click", (e) => {
@@ -286,7 +315,7 @@ function bindEvents(): void {
       if (mode === "login" && emailEl && pwEl) {
         await authService.login(emailEl.value, pwEl.value);
         closeDialog(dialogEl);
-        showToast("Login realizado! Sincronizando biblioteca…", { tone: "success" });
+        showToast("Login realizado! Carregando sua biblioteca…", { tone: "success" });
         await store.refreshFromStorage();
       } else if (mode === "signup" && emailEl && pwEl) {
         const res = await authService.signup(emailEl.value, pwEl.value, nameEl?.value);

@@ -4,6 +4,7 @@ import type {
   GameList,
   IgdbGame,
   ListEntry,
+  Playthrough,
   UserMeta,
 } from "../../src/types/models.ts";
 
@@ -15,8 +16,26 @@ export const GAME_STATUSES = [
   "dropped",
 ] as const;
 
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const IGDB_IMAGE_ID_FROM_URL_RE = /images\.igdb\.com\/igdb\/image\/upload\/t_[a-z0-9_]+\/([a-zA-Z0-9_-]+)\.[a-z0-9]+/i;
+
+export function isValidIsoDate(value: string): boolean {
+  const m = ISO_DATE_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
 
 export function isSafeHttpUrl(url: string): boolean {
   try {
@@ -27,11 +46,30 @@ export function isSafeHttpUrl(url: string): boolean {
   }
 }
 
-export function sanitizeOptionalUrl(url: string | null | undefined): string | null {
+export function isSafeHttpsUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeOptionalUrl(
+  url: string | null | undefined,
+  requireHttps = false,
+): string | null {
   if (!url) return null;
   const trimmed = url.trim();
   if (!trimmed || trimmed.length > 2048) return null;
-  return isSafeHttpUrl(trimmed) ? trimmed : null;
+  const ok = requireHttps ? isSafeHttpsUrl(trimmed) : isSafeHttpUrl(trimmed);
+  return ok ? trimmed : null;
+}
+
+export function extractImageIdFromIgdbUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const match = IGDB_IMAGE_ID_FROM_URL_RE.exec(url);
+  return match?.[1] ?? null;
 }
 
 export function normalizeTagName(raw: string): string {
@@ -68,40 +106,201 @@ const safeUrlSchema = z
     message: "URL deve usar protocolo http:// ou https://",
   });
 
-export const igdbGameSchema: z.ZodType<IgdbGame> = z.object({
-  id: z.number().int().positive(),
-  name: z.string().trim().min(1).max(300),
-  cover_url: safeUrlSchema.nullable().optional().transform((v) => (v ? v : null)),
-  summary: z.string().max(10000).nullable().optional().transform((v) => v ?? null),
-  genres: z.array(z.string().trim().min(1).max(80)).max(20).optional().default([]),
-  rating: z
-    .number()
-    .min(0)
-    .max(100)
-    .nullable()
-    .optional()
-    .transform((v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null)),
-  year: z
-    .number()
-    .int()
-    .min(1950)
-    .max(2100)
-    .nullable()
-    .optional()
-    .transform((v) => v ?? null),
-  developer: z.string().trim().max(200).nullable().optional().transform((v) => (v ? v : null)),
-  platforms: z.array(z.string().trim().min(1).max(100)).max(30).optional().default([]),
-  screenshots: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
-});
+const safeHttpsUrlSchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine((v) => v === "" || isSafeHttpsUrl(v), {
+    message: "URL da capa deve usar protocolo https://",
+  });
 
 const optionalDateSchema = z
   .string()
   .trim()
-  .refine((v) => v === "" || ISO_DATE_RE.test(v), {
-    message: "Data deve estar no formato YYYY-MM-DD",
+  .refine((v) => v === "" || isValidIsoDate(v), {
+    message: "Data inválida. Use uma data real no formato YYYY-MM-DD.",
   })
   .optional()
   .transform((v) => (v ? v : undefined));
+
+const nullableDateSchema = z
+  .string()
+  .trim()
+  .refine((v) => v === "" || isValidIsoDate(v), {
+    message: "Data inválida. Use uma data real no formato YYYY-MM-DD.",
+  })
+  .nullable()
+  .optional()
+  .transform((v) => (v === undefined ? undefined : v ? v : null));
+
+const timeToBeatSchema = z
+  .object({
+    hastily: z.number().min(0).max(10000).nullable().optional(),
+    normally: z.number().min(0).max(10000).nullable().optional(),
+    completely: z.number().min(0).max(10000).nullable().optional(),
+  })
+  .nullable()
+  .optional();
+
+const igdbWebsiteSchema = z.object({
+  category: z.number().int().min(0).max(100),
+  label: z.string().trim().min(1).max(60),
+  url: z
+    .string()
+    .trim()
+    .max(2048)
+    .refine((v) => isSafeHttpUrl(v), { message: "URL de website inválida." }),
+});
+
+const igdbSimilarGameSchema = z.object({
+  id: z.number().int().positive(),
+  name: z.string().trim().min(1).max(300),
+  coverImageId: z.string().trim().max(120).nullable().default(null),
+  cover_url: safeUrlSchema.nullable().optional().transform((v) => (v ? v : null)),
+  year: z.number().int().min(1950).max(2100).nullable().optional(),
+  rating: z.number().min(0).max(100).nullable().optional(),
+});
+
+const igdbReleasePlatformDateSchema = z.object({
+  platform: z.string().trim().min(1).max(100),
+  date: z
+    .string()
+    .trim()
+    .refine((v) => isValidIsoDate(v), { message: "Data de lançamento inválida." })
+    .nullable(),
+  human: z.string().trim().max(80).nullable(),
+  timestamp: z.number().int().nullable(),
+});
+
+const stringList = (maxItem: number, maxLen: number) =>
+  z.array(z.string().trim().min(1).max(maxItem)).max(maxLen).optional();
+
+export const igdbGameSchema: z.ZodType<IgdbGame> = z
+  .object({
+    id: z.number().int().positive(),
+    name: z.string().trim().min(1).max(300),
+    slug: z.string().trim().max(200).nullable().optional(),
+    gameType: z.string().trim().max(60).nullable().optional(),
+    gameTypeId: z.number().int().min(0).max(100).nullable().optional(),
+    coverImageId: z.string().trim().max(120).nullable().optional(),
+    cover_url: safeUrlSchema.nullable().optional().transform((v) => (v ? v : null)),
+    artworkImageIds: stringList(120, 20),
+    screenshotImageIds: stringList(120, 20),
+    screenshots: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+    summary: z.string().max(10000).nullable().optional().transform((v) => v ?? null),
+    genres: z.array(z.string().trim().min(1).max(80)).max(20).optional().default([]),
+    themes: stringList(80, 20),
+    gameModes: stringList(80, 15),
+    rating: z
+      .number()
+      .min(0)
+      .max(100)
+      .nullable()
+      .optional()
+      .transform((v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null)),
+    aggregatedRating: z
+      .number()
+      .min(0)
+      .max(100)
+      .nullable()
+      .optional()
+      .transform((v) =>
+        v === undefined ? undefined : typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null,
+      ),
+    totalRating: z
+      .number()
+      .min(0)
+      .max(100)
+      .nullable()
+      .optional()
+      .transform((v) =>
+        v === undefined ? undefined : typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null,
+      ),
+    hypes: z.number().int().min(0).max(10_000_000).nullable().optional(),
+    year: z
+      .number()
+      .int()
+      .min(1950)
+      .max(2100)
+      .nullable()
+      .optional()
+      .transform((v) => v ?? null),
+    releaseDate: z
+      .string()
+      .trim()
+      .refine((v) => v === "" || isValidIsoDate(v), {
+        message: "releaseDate inválida.",
+      })
+      .nullable()
+      .optional()
+      .transform((v) => (v === undefined ? undefined : v ? v : null)),
+    releaseDateHuman: z.string().trim().max(80).nullable().optional(),
+    developer: z.string().trim().max(200).nullable().optional().transform((v) => (v ? v : null)),
+    developers: stringList(200, 15),
+    publishers: stringList(200, 15),
+    platforms: z.array(z.string().trim().min(1).max(100)).max(50).optional().default([]),
+    timeToBeat: timeToBeatSchema,
+    franchises: stringList(160, 15),
+    collections: stringList(160, 15),
+    similarGames: z.array(igdbSimilarGameSchema).max(20).optional(),
+    websites: z.array(igdbWebsiteSchema).max(20).optional(),
+    youtubeVideoIds: stringList(64, 10),
+    platformReleases: z.array(igdbReleasePlatformDateSchema).max(50).optional(),
+    syncedAt: z.number().int().positive().optional(),
+  })
+  .transform((val): IgdbGame => {
+    const coverImageId = val.coverImageId || extractImageIdFromIgdbUrl(val.cover_url);
+    const mergedScreenshots =
+      val.screenshotImageIds?.length
+        ? val.screenshotImageIds
+        : val.screenshots;
+    const developers =
+      val.developers?.length
+        ? val.developers
+        : val.developer
+          ? [val.developer]
+          : undefined;
+    return {
+      ...val,
+      coverImageId: coverImageId ?? null,
+      screenshots: mergedScreenshots,
+      screenshotImageIds: mergedScreenshots.length ? mergedScreenshots : val.screenshotImageIds,
+      developer: val.developer ?? developers?.[0] ?? null,
+      developers,
+    };
+  });
+
+export const playthroughSchema: z.ZodType<Playthrough> = z
+  .object({
+    id: z.string().trim().min(1).max(100),
+    platform: z.string().trim().max(80).optional().default(""),
+    status: z.enum(GAME_STATUSES).optional().default("playing"),
+    hours: z.number().min(0).max(100000).optional().default(0),
+    dateStart: optionalDateSchema,
+    dateEnd: optionalDateSchema,
+    notes: z
+      .string()
+      .max(10000)
+      .optional()
+      .transform((v) => {
+        const clean = v?.trim();
+        return clean ? clean : undefined;
+      }),
+    createdAt: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .default(() => new Date().toISOString()),
+  })
+  .refine(
+    (data) => !(data.dateStart && data.dateEnd && data.dateEnd < data.dateStart),
+    {
+      message: "Data de fim da jogada não pode ser anterior à data de início.",
+      path: ["dateEnd"],
+    },
+  );
 
 export const gameCreateSchema = z
   .object({
@@ -111,13 +310,14 @@ export const gameCreateSchema = z
     status: z.enum(GAME_STATUSES).optional().default("playing"),
     rating: z.number().int().min(0).max(5).optional().default(0),
     hours: z.number().min(0).max(100000).optional().default(0),
-    colorIdx: z.number().int().min(0).max(7).optional().default(0),
+    colorIdx: z.number().int().min(0).max(7).optional(),
     notes: z.string().max(10000).optional().default(""),
     tags: z.array(z.string().max(40)).max(30).optional().transform(dedupeTags),
     dateStart: optionalDateSchema,
     dateEnd: optionalDateSchema,
-    coverUrl: safeUrlSchema.optional().transform((v) => (v ? v : undefined)),
+    coverUrl: safeHttpsUrlSchema.optional().transform((v) => (v ? v : undefined)),
     igdb: igdbGameSchema.nullable().optional().transform((v) => v ?? undefined),
+    playthroughs: z.array(playthroughSchema).max(100).optional(),
     createdAt: z.number().int().positive().optional(),
   })
   .refine(
@@ -136,12 +336,21 @@ export const gameUpdateSchema = z
     rating: z.number().int().min(0).max(5).optional(),
     hours: z.number().min(0).max(100000).optional(),
     colorIdx: z.number().int().min(0).max(7).optional(),
-    notes: z.string().max(10000).optional(),
-    tags: z.array(z.string().max(40)).max(30).optional().transform((v) => (v === undefined ? undefined : dedupeTags(v))),
-    dateStart: optionalDateSchema.nullable(),
-    dateEnd: optionalDateSchema.nullable(),
-    coverUrl: safeUrlSchema.nullable().optional(),
+    notes: z.string().max(10000).nullable().optional(),
+    tags: z
+      .array(z.string().max(40))
+      .max(30)
+      .nullable()
+      .optional()
+      .transform((v) => (v === undefined ? undefined : v === null ? null : dedupeTags(v))),
+    dateStart: nullableDateSchema,
+    dateEnd: nullableDateSchema,
+    coverUrl: safeHttpsUrlSchema
+      .nullable()
+      .optional()
+      .transform((v) => (v === undefined ? undefined : v ? v : null)),
     igdb: igdbGameSchema.nullable().optional(),
+    playthroughs: z.array(playthroughSchema).max(100).nullable().optional(),
     version: z.number().int().positive().optional(),
   })
   .refine(
@@ -235,21 +444,21 @@ export const listEntryInputSchema = z
 
 export const listCreateSchema = z.object({
   id: z.string().trim().min(1).max(100).optional(),
-  name: z.string().trim().min(1, "Nome da lista é obrigatório").max(48),
-  description: z.string().trim().max(120).optional().default(""),
+  name: z.string().trim().min(1, "Nome da lista é obrigatório").max(80),
+  description: z.string().trim().max(240).optional().default(""),
   color: z
     .string()
     .trim()
     .regex(HEX_COLOR_RE, "Cor inválida")
     .optional()
-    .default("#00FF94"),
+    .default("#10B981"),
   entries: z.array(listEntryInputSchema).max(500).optional().default([]),
   createdAt: z.number().int().positive().optional(),
 });
 
 export const listUpdateSchema = z.object({
-  name: z.string().trim().min(1).max(48).optional(),
-  description: z.string().trim().max(120).optional(),
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(240).optional(),
   color: z.string().trim().regex(HEX_COLOR_RE, "Cor inválida").optional(),
   version: z.number().int().positive().optional(),
 });
@@ -276,7 +485,19 @@ export const igdbRequestSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("search"),
     query: z.string().trim().min(2).max(120),
-    limit: z.number().int().min(1).max(20).optional().default(8),
+    limit: z.number().int().min(1).max(20).optional().default(12),
+  }),
+  z.object({
+    action: z.literal("details"),
+    igdbId: z.number().int().positive(),
+  }),
+  z.object({
+    action: z.literal("batchRefresh"),
+    igdbIds: z
+      .array(z.number().int().positive())
+      .min(1)
+      .max(500)
+      .transform((ids) => Array.from(new Set(ids))),
   }),
   z.object({
     action: z.literal("releases"),
@@ -288,6 +509,67 @@ export const igdbRequestSchema = z.discriminatedUnion("action", [
     igdbId: z.number().int().positive(),
   }),
 ]);
+
+function sanitizeImportedPlaythroughs(raw: unknown): Playthrough[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: Playthrough[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const p = item as Record<string, unknown>;
+    const id =
+      typeof p.id === "string" && p.id.trim()
+        ? p.id.trim().slice(0, 100)
+        : crypto.randomUUID();
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const statusRaw = typeof p.status === "string" ? p.status : "playing";
+    const status = (GAME_STATUSES as readonly string[]).includes(statusRaw)
+      ? (statusRaw as Game["status"])
+      : "playing";
+
+    const hoursNum = Number(p.hours);
+    const hours = Number.isFinite(hoursNum)
+      ? Math.max(0, Math.min(100000, hoursNum))
+      : 0;
+
+    const dateStart =
+      typeof p.dateStart === "string" && isValidIsoDate(p.dateStart.trim())
+        ? p.dateStart.trim()
+        : undefined;
+    let dateEnd =
+      typeof p.dateEnd === "string" && isValidIsoDate(p.dateEnd.trim())
+        ? p.dateEnd.trim()
+        : undefined;
+    if (dateStart && dateEnd && dateEnd < dateStart) {
+      dateEnd = undefined;
+    }
+
+    const notes =
+      typeof p.notes === "string" && p.notes.trim()
+        ? p.notes.trim().slice(0, 10000)
+        : undefined;
+
+    const createdAt =
+      typeof p.createdAt === "string" && p.createdAt.trim()
+        ? p.createdAt.trim().slice(0, 64)
+        : new Date().toISOString();
+
+    out.push({
+      id,
+      platform: typeof p.platform === "string" ? p.platform.trim().slice(0, 80) : "",
+      status,
+      hours,
+      dateStart,
+      dateEnd,
+      notes,
+      createdAt,
+    });
+    if (out.length >= 100) break;
+  }
+  return out.length ? out : undefined;
+}
 
 /** Lenient sanitizer for legacy v1/v2 backup game items (skips unrecoverable entries instead of crashing). */
 export function sanitizeImportedGame(raw: unknown): Game | null {
@@ -314,14 +596,14 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
   const colorNum = Number(g.colorIdx);
   const colorIdx = Number.isFinite(colorNum)
     ? Math.abs(Math.trunc(colorNum)) % 8
-    : 0;
+    : undefined;
 
   const dateStart =
-    typeof g.dateStart === "string" && ISO_DATE_RE.test(g.dateStart.trim())
+    typeof g.dateStart === "string" && isValidIsoDate(g.dateStart.trim())
       ? g.dateStart.trim()
       : undefined;
   let dateEnd =
-    typeof g.dateEnd === "string" && ISO_DATE_RE.test(g.dateEnd.trim())
+    typeof g.dateEnd === "string" && isValidIsoDate(g.dateEnd.trim())
       ? g.dateEnd.trim()
       : undefined;
   if (dateStart && dateEnd && dateEnd < dateStart) {
@@ -338,15 +620,27 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
       const rawIg = g.igdb as Record<string, unknown>;
       const igId = Number(rawIg.id);
       if (Number.isInteger(igId) && igId > 0) {
+        const cover_url = sanitizeOptionalUrl(
+          typeof rawIg.cover_url === "string" ? rawIg.cover_url : null,
+        );
+        const coverImageId =
+          typeof rawIg.coverImageId === "string" && rawIg.coverImageId.trim()
+            ? rawIg.coverImageId.trim().slice(0, 120)
+            : extractImageIdFromIgdbUrl(cover_url);
+        const screenshots = Array.isArray(rawIg.screenshots)
+          ? rawIg.screenshots
+              .filter((x): x is string => typeof x === "string" && !!x.trim())
+              .map((x) => x.trim().slice(0, 120))
+              .slice(0, 20)
+          : [];
         igdb = {
           id: igId,
           name:
             typeof rawIg.name === "string" && rawIg.name.trim()
               ? rawIg.name.trim().slice(0, 300)
               : title,
-          cover_url: sanitizeOptionalUrl(
-            typeof rawIg.cover_url === "string" ? rawIg.cover_url : null,
-          ),
+          coverImageId: coverImageId ?? null,
+          cover_url,
           summary:
             typeof rawIg.summary === "string" && rawIg.summary.trim()
               ? rawIg.summary.slice(0, 10000)
@@ -376,14 +670,10 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
             ? rawIg.platforms
                 .filter((x): x is string => typeof x === "string" && !!x.trim())
                 .map((x) => x.trim().slice(0, 100))
-                .slice(0, 30)
+                .slice(0, 50)
             : [],
-          screenshots: Array.isArray(rawIg.screenshots)
-            ? rawIg.screenshots
-                .filter((x): x is string => typeof x === "string" && !!x.trim())
-                .map((x) => x.trim().slice(0, 120))
-                .slice(0, 20)
-            : [],
+          screenshots,
+          screenshotImageIds: screenshots.length ? screenshots : undefined,
         };
       }
     }
@@ -400,14 +690,17 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
       ? g.id.trim().slice(0, 100)
       : crypto.randomUUID();
 
+  // Require https:// for coverUrl
   const coverUrl =
     typeof g.coverUrl === "string"
-      ? sanitizeOptionalUrl(g.coverUrl) ?? undefined
+      ? sanitizeOptionalUrl(g.coverUrl, true) ?? undefined
       : undefined;
 
   const tags = Array.isArray(g.tags)
     ? dedupeTags(g.tags.filter((t): t is string => typeof t === "string"))
     : [];
+
+  const playthroughs = sanitizeImportedPlaythroughs(g.playthroughs);
 
   return {
     id,
@@ -423,6 +716,7 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
     dateEnd,
     coverUrl,
     igdb,
+    playthroughs,
     createdAt,
     updatedAt: now,
     version: 1,
@@ -433,7 +727,7 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
 export function sanitizeImportedList(raw: unknown): GameList | null {
   if (!raw || typeof raw !== "object") return null;
   const l = raw as Record<string, unknown>;
-  const name = typeof l.name === "string" ? l.name.trim().slice(0, 48) : "";
+  const name = typeof l.name === "string" ? l.name.trim().slice(0, 80) : "";
   if (!name) return null;
 
   const now = Date.now();
@@ -442,11 +736,11 @@ export function sanitizeImportedList(raw: unknown): GameList | null {
       ? l.id.trim().slice(0, 100)
       : crypto.randomUUID();
   const description =
-    typeof l.description === "string" ? l.description.trim().slice(0, 120) : "";
+    typeof l.description === "string" ? l.description.trim().slice(0, 240) : "";
   const color =
     typeof l.color === "string" && HEX_COLOR_RE.test(l.color.trim())
       ? l.color.trim()
-      : "#00FF94";
+      : "#10B981";
   const createdAt =
     typeof l.createdAt === "number" && Number.isFinite(l.createdAt) && l.createdAt > 0
       ? Math.trunc(l.createdAt)
@@ -487,6 +781,7 @@ export function sanitizeImportedList(raw: unknown): GameList | null {
           igdbData: {
             id: igdbIdNum,
             name: igName,
+            coverImageId: extractImageIdFromIgdbUrl(cover_url),
             cover_url,
             summary: typeof rawD.summary === "string" ? rawD.summary.slice(0, 10000) : null,
             genres: Array.isArray(rawD.genres)
@@ -503,7 +798,7 @@ export function sanitizeImportedList(raw: unknown): GameList | null {
             developer:
               typeof rawD.developer === "string" ? rawD.developer.slice(0, 200) : null,
             platforms: Array.isArray(rawD.platforms)
-              ? rawD.platforms.filter((x): x is string => typeof x === "string").slice(0, 30)
+              ? rawD.platforms.filter((x): x is string => typeof x === "string").slice(0, 50)
               : [],
             screenshots: [],
           },

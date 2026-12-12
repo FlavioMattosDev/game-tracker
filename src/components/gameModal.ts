@@ -1,13 +1,33 @@
-import { COLORS, PLATFORMS, STATUS, STATUS_ORDER } from "../config/constants";
+import {
+  FALLBACK_PLATFORMS,
+  normalizePlatformName,
+  STATUS,
+  STATUS_ORDER,
+} from "../config/constants";
 import * as igdbService from "../services/igdb";
 import { store } from "../state/store";
-import type { Game, GameStatus, IgdbGame } from "../types/models";
-import { diffDays, validateDateRange } from "../utils/dates";
+import type {
+  Game,
+  GameCreateInput,
+  GameStatus,
+  GameUpdateInput,
+  IgdbGame,
+} from "../types/models";
+import { diffDays, todayIso, validateDateRange } from "../utils/dates";
 import { debounce } from "../utils/dom";
 import { icon } from "../utils/icons";
-import { clampHours, esc, safeUrl } from "../utils/sanitize";
+import { clampHours, esc, safeHttpsUrl, safeUrl } from "../utils/sanitize";
 import { showToast } from "../utils/toast";
-import { closeDialog, ensureDialogMount, openDialog } from "./dialog";
+import { openAuthModal } from "./authModal";
+import { openConfirm } from "./confirmModal";
+import { openDetailModal } from "./detailModal";
+import {
+  closeDialog,
+  ensureDialogMount,
+  openDialog,
+  requestCloseDialog,
+  setDialogCloseGuard,
+} from "./dialog";
 
 export interface OpenAddGamePrefill {
   title?: string;
@@ -18,28 +38,120 @@ export interface OpenAddGamePrefill {
 
 let dialogEl: HTMLDialogElement | null = null;
 let editId: string | null = null;
+let selectedStatus: GameStatus = "playing";
 let selectedRating = 0;
-let selectedColorIdx = 0;
 let selectedTags: string[] = [];
 let selectedIgdb: IgdbGame | null = null;
 let acResults: IgdbGame[] = [];
 let acFocusIdx = -1;
+let acOpen = false;
 let saving = false;
+let bypassCloseGuard = false;
+let initialSnapshot = "";
 
 const acAbort = igdbService.createAbortableController();
+const detailsAbort = igdbService.createAbortableController();
 
-function buildPlatformOptions(currentPlatform: string): string {
-  const base: string[] = [...PLATFORMS];
-  const extra =
-    currentPlatform && !base.includes(currentPlatform) ? [currentPlatform] : [];
-  const opts = [...base, ...extra];
-  return [
+function gameTypeBadgeClass(gameType?: string | null): string {
+  const lower = (gameType || "").toLowerCase();
+  if (!lower || lower.includes("base")) return "game-type-badge--base";
+  if (lower.includes("dlc")) return "game-type-badge--dlc";
+  if (lower.includes("expans")) return "game-type-badge--expansion";
+  if (lower.includes("remake")) return "game-type-badge--remake";
+  if (lower.includes("remaster")) return "game-type-badge--remaster";
+  if (lower.includes("edi")) return "game-type-badge--edition";
+  if (lower.includes("bundle") || lower.includes("pack")) return "game-type-badge--bundle";
+  if (lower.includes("mod")) return "game-type-badge--mod";
+  return "game-type-badge--base";
+}
+
+function getPreviewCoverUrl(igdb: IgdbGame | null): string | null {
+  if (!igdb) return null;
+  if (igdb.coverImageId) {
+    return igdbService.igdbImageUrl(igdb.coverImageId, "cover_big_2x");
+  }
+  return safeUrl(igdb.cover_url);
+}
+
+function getPlatformOptionsForCurrentState(currentPlatform: string): {
+  options: string[];
+  fromIgdb: boolean;
+} {
+  const igdbPlatforms = (selectedIgdb?.platforms ?? [])
+    .map((p) => normalizePlatformName(p))
+    .filter(Boolean);
+
+  const uniqueIgdb = Array.from(new Set(igdbPlatforms));
+  if (uniqueIgdb.length > 0) {
+    const list =
+      currentPlatform && !uniqueIgdb.includes(currentPlatform)
+        ? [currentPlatform, ...uniqueIgdb]
+        : uniqueIgdb;
+    return { options: list, fromIgdb: true };
+  }
+
+  const fallback: string[] = [...FALLBACK_PLATFORMS];
+  const list =
+    currentPlatform && !fallback.includes(currentPlatform)
+      ? [currentPlatform, ...fallback]
+      : fallback;
+  return { options: list, fromIgdb: false };
+}
+
+function renderPlatformSelect(preferredPlatform?: string): void {
+  if (!dialogEl) return;
+  const platSelect = dialogEl.querySelector<HTMLSelectElement>("#gm-platform");
+  const hintEl = dialogEl.querySelector<HTMLElement>("#gm-platform-hint");
+  if (!platSelect) return;
+
+  const current = preferredPlatform !== undefined ? preferredPlatform : platSelect.value;
+  const { options, fromIgdb } = getPlatformOptionsForCurrentState(current);
+
+  platSelect.innerHTML = [
     `<option value="">Selecionar…</option>`,
-    ...opts.map(
+    ...options.map(
       (p) =>
-        `<option value="${esc(p)}"${p === currentPlatform ? " selected" : ""}>${esc(p)}</option>`,
+        `<option value="${esc(p)}"${p === current ? " selected" : ""}>${esc(p)}</option>`,
     ),
   ].join("");
+  platSelect.value = options.includes(current) ? current : "";
+
+  if (hintEl) {
+    hintEl.textContent = fromIgdb
+      ? `Plataformas oficiais deste título no IGDB (${options.length})`
+      : "Lista padrão para cadastro manual";
+  }
+}
+
+function renderStatusSegmentedMarkup(): string {
+  return STATUS_ORDER.map(
+    (s) => `
+      <button
+        type="button"
+        class="status-seg-btn"
+        data-gm-status="${s}"
+        aria-pressed="${s === selectedStatus}"
+      >${esc(STATUS[s].label)}</button>`,
+  ).join("");
+}
+
+function updateStatusSegmentedUi(): void {
+  if (!dialogEl) return;
+  dialogEl.querySelectorAll<HTMLButtonElement>("[data-gm-status]").forEach((btn) => {
+    const active = btn.dataset.gmStatus === selectedStatus;
+    btn.setAttribute("aria-pressed", String(active));
+    btn.classList.toggle("is-active", active);
+  });
+
+  // Contextual progressive disclosure: hide Rating, Hours & Dates when status is wishlist
+  const isWishlist = selectedStatus === "wishlist";
+  const ratingField = dialogEl.querySelector<HTMLElement>("#gm-rating-field");
+  const hoursField = dialogEl.querySelector<HTMLElement>("#gm-hours-field");
+  const datesField = dialogEl.querySelector<HTMLElement>("#gm-dates-field");
+
+  if (ratingField) ratingField.hidden = isWishlist;
+  if (hoursField) hoursField.hidden = isWishlist;
+  if (datesField) datesField.hidden = isWishlist;
 }
 
 function renderStarsMarkup(): string {
@@ -61,31 +173,11 @@ function renderStarsMarkup(): string {
     .join("");
 }
 
-function renderColorSwatchesMarkup(): string {
-  return COLORS.map(
-    (c, idx) => `
-    <label
-      class="color-swatch-label"
-      style="background:${c.bg};box-shadow:0 2px 8px ${c.accent}44"
-      title="${esc(c.name)}"
-    >
-      <input
-        type="radio"
-        name="game-color"
-        value="${idx}"
-        class="visually-hidden"
-        ${selectedColorIdx === idx ? "checked" : ""}
-      />
-      <span class="sr-only">Cor ${esc(c.name)}</span>
-    </label>`,
-  ).join("");
-}
-
 function renderTagSelectorMarkup(): string {
   const allTags = store.getState().tags;
   const merged = Array.from(new Set([...allTags, ...selectedTags]));
   if (!merged.length) {
-    return `<span class="tag-sel-empty">Nenhuma tag criada ainda. Crie uma tag abaixo para começar.</span>`;
+    return `<span class="tag-sel-empty">Nenhuma tag criada ainda. Crie uma abaixo para organizar sua biblioteca.</span>`;
   }
   return merged
     .map((tag) => {
@@ -144,27 +236,67 @@ function updateDateDuration(): void {
   }
 }
 
+function renderDuplicateBanner(): void {
+  if (!dialogEl) return;
+  const box = dialogEl.querySelector<HTMLElement>("#gm-duplicate-banner");
+  if (!box) return;
+
+  if (editId || !selectedIgdb?.id) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+
+  const existing = store.findGameByIgdbId(selectedIgdb.id);
+  if (!existing) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+
+  box.hidden = false;
+  box.className = "inline-banner inline-banner--info";
+  box.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:8px;inline-size:100%">
+      <div style="display:flex;align-items:center;gap:8px">
+        ${icon("info", "", 16)}
+        <span><strong>"${esc(existing.title)}"</strong> já está na sua biblioteca (${esc(STATUS[existing.status].label)}). Em vez de duplicar, você pode registrar um Replay no mesmo jogo:</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button type="button" class="btn-primary btn-sm" data-gm-open-replay="${esc(existing.id)}">
+          ${icon("repeat", "", 14)} Registrar Replay (nova jogada)
+        </button>
+        <button type="button" class="btn-subtle btn-sm" data-gm-open-existing="${esc(existing.id)}">
+          Abrir registro existente
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function updateIgdbPreview(): void {
   if (!dialogEl) return;
   const preview = dialogEl.querySelector<HTMLElement>("#gm-igdb-preview");
-  const colorRow = dialogEl.querySelector<HTMLElement>("#gm-color-row");
+  const unlinkBtn = dialogEl.querySelector<HTMLButtonElement>("#gm-adv-unlink-igdb");
   if (!preview) return;
+
+  renderDuplicateBanner();
 
   if (!selectedIgdb) {
     preview.hidden = true;
-    if (colorRow) colorRow.hidden = false;
+    if (unlinkBtn) unlinkBtn.hidden = true;
     return;
   }
 
   preview.hidden = false;
-  if (colorRow) colorRow.hidden = Boolean(selectedIgdb.cover_url);
+  if (unlinkBtn) unlinkBtn.hidden = false;
 
   const img = preview.querySelector<HTMLImageElement>("#gm-igdb-img");
   const title = preview.querySelector<HTMLElement>("#gm-igdb-title");
   const meta = preview.querySelector<HTMLElement>("#gm-igdb-meta");
   const genres = preview.querySelector<HTMLElement>("#gm-igdb-genres");
 
-  const safeCover = safeUrl(selectedIgdb.cover_url);
+  const safeCover = getPreviewCoverUrl(selectedIgdb);
   if (img) {
     if (safeCover) {
       img.src = safeCover;
@@ -175,14 +307,25 @@ function updateIgdbPreview(): void {
       img.removeAttribute("src");
     }
   }
-  if (title) title.textContent = selectedIgdb.name;
+  if (title) {
+    const typeBadge = selectedIgdb.gameType
+      ? ` <span class="game-type-badge ${gameTypeBadgeClass(selectedIgdb.gameType)}">${esc(selectedIgdb.gameType)}</span>`
+      : "";
+    title.innerHTML = `${esc(selectedIgdb.name)}${typeBadge}`;
+  }
   if (meta) {
-    meta.textContent = [selectedIgdb.developer, selectedIgdb.year]
-      .filter(Boolean)
-      .join(" · ");
+    const parts = [
+      selectedIgdb.developer,
+      selectedIgdb.releaseDateHuman || selectedIgdb.year,
+      selectedIgdb.timeToBeat?.normally
+        ? `~${selectedIgdb.timeToBeat.normally}h`
+        : null,
+    ].filter(Boolean);
+    meta.textContent = parts.join(" · ");
   }
   if (genres) {
     genres.innerHTML = (selectedIgdb.genres ?? [])
+      .slice(0, 4)
       .map((g) => `<span class="preview-genre">${esc(g)}</span>`)
       .join("");
   }
@@ -193,6 +336,7 @@ function closeAutocomplete(): void {
   acAbort.abort();
   acResults = [];
   acFocusIdx = -1;
+  acOpen = false;
   const dd = dialogEl.querySelector<HTMLElement>("#gm-igdb-dropdown");
   const titleInput = dialogEl.querySelector<HTMLInputElement>("#gm-title");
   if (dd) {
@@ -205,6 +349,21 @@ function closeAutocomplete(): void {
   }
 }
 
+function renderAutocompleteMessage(html: string): void {
+  if (!dialogEl) return;
+  const dd = dialogEl.querySelector<HTMLElement>("#gm-igdb-dropdown");
+  const titleInput = dialogEl.querySelector<HTMLInputElement>("#gm-title");
+  if (!dd || !titleInput) return;
+
+  acResults = [];
+  acFocusIdx = -1;
+  acOpen = true;
+  dd.innerHTML = html;
+  dd.hidden = false;
+  titleInput.setAttribute("aria-expanded", "true");
+  titleInput.removeAttribute("aria-activedescendant");
+}
+
 function renderAutocomplete(results: IgdbGame[], loading = false): void {
   if (!dialogEl) return;
   const dd = dialogEl.querySelector<HTMLElement>("#gm-igdb-dropdown");
@@ -212,29 +371,41 @@ function renderAutocomplete(results: IgdbGame[], loading = false): void {
   if (!dd || !titleInput) return;
 
   if (loading) {
-    dd.innerHTML = `<div class="ac-loading"><progress class="gv-spinner" aria-label="Buscando"></progress><span>Buscando no IGDB…</span></div>`;
-    dd.hidden = false;
-    titleInput.setAttribute("aria-expanded", "true");
+    renderAutocompleteMessage(
+      `<div class="ac-loading"><progress class="gv-spinner" aria-label="Buscando"></progress><span>Buscando no catálogo IGDB…</span></div>`,
+    );
     return;
   }
 
   acResults = results;
   acFocusIdx = -1;
+  acOpen = true;
 
   if (!results.length) {
-    dd.innerHTML = `<div class="ac-loading">Nenhum jogo encontrado no IGDB.</div>`;
-    dd.hidden = false;
-    titleInput.setAttribute("aria-expanded", "true");
+    renderAutocompleteMessage(
+      `<div class="ac-loading">Nenhum título encontrado no IGDB. Você ainda pode salvar este jogo manualmente.</div>`,
+    );
     return;
   }
 
   dd.innerHTML = results
     .map((item, idx) => {
-      const sub = [item.developer, item.year].filter(Boolean).join(" · ");
-      const cover = safeUrl(item.cover_url);
-      const score = item.rating
-        ? `<span class="ac-score">${Math.round(item.rating)}</span>`
+      const inLib = Boolean(store.findGameByIgdbId(item.id));
+      const plats = item.platforms.slice(0, 3).join(", ");
+      const sub = [item.year, item.developer, plats].filter(Boolean).join(" · ");
+      const cover = item.coverImageId
+        ? igdbService.igdbImageUrl(item.coverImageId, "cover_small")
+        : safeUrl(item.cover_url);
+      const displayScore = item.totalRating ?? item.rating;
+      const score = displayScore
+        ? `<span class="ac-score tabular" title="Score IGDB">${Math.round(displayScore)}</span>`
         : "";
+      const typeLabel = item.gameType || "Jogo Base";
+      const typeBadge = `<span class="game-type-badge ${gameTypeBadgeClass(typeLabel)}">${esc(typeLabel)}</span>`;
+      const inLibBadge = inLib
+        ? `<span class="game-type-badge game-type-badge--in-library">Na biblioteca</span>`
+        : "";
+
       return `<button
         type="button"
         role="option"
@@ -248,8 +419,12 @@ function renderAutocomplete(results: IgdbGame[], loading = false): void {
             ? `<img class="ac-cover" src="${esc(cover)}" alt="" loading="lazy" />`
             : `<span class="ac-placeholder" aria-hidden="true">${icon("gamepad", "", 18)}</span>`
         }
-        <span style="flex:1;min-inline-size:0">
-          <span class="ac-name" style="display:block">${esc(item.name)}</span>
+        <span class="ac-info" style="flex:1;min-inline-size:0">
+          <span class="ac-name-row">
+            <span class="ac-name">${esc(item.name)}</span>
+            ${typeBadge}
+            ${inLibBadge}
+          </span>
           ${sub ? `<span class="ac-sub" style="display:block">${esc(sub)}</span>` : ""}
         </span>
         ${score}
@@ -279,48 +454,143 @@ function updateAcFocus(): void {
   }
 }
 
+async function enrichSelectedIgdbDetails(igdbId: number): Promise<void> {
+  const signal = detailsAbort.next();
+  try {
+    const res = await igdbService.fetchGameDetails(igdbId, signal);
+    if (signal.aborted || !res.ok || !res.data) return;
+    if (selectedIgdb?.id !== igdbId) return;
+
+    selectedIgdb = { ...selectedIgdb, ...res.data };
+    const platSelect = dialogEl?.querySelector<HTMLSelectElement>("#gm-platform");
+    const prevPlat = platSelect?.value ?? "";
+    const nextPlat =
+      prevPlat && selectedIgdb.platforms.includes(prevPlat)
+        ? prevPlat
+        : selectedIgdb.platforms[0] ?? prevPlat;
+    renderPlatformSelect(nextPlat);
+
+    // If unreleased game on new add, auto-suggest wishlist
+    if (
+      !editId &&
+      selectedIgdb.releaseDate &&
+      selectedIgdb.releaseDate > todayIso() &&
+      selectedStatus === "playing"
+    ) {
+      applyStatusSelection("wishlist", false);
+    }
+
+    updateIgdbPreview();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return;
+  }
+}
+
 function pickAutocomplete(index: number): void {
   const picked = acResults[index];
   if (!picked || !dialogEl) return;
 
   selectedIgdb = picked;
   const titleInput = dialogEl.querySelector<HTMLInputElement>("#gm-title");
-  const platSelect = dialogEl.querySelector<HTMLSelectElement>("#gm-platform");
+  const coverInput = dialogEl.querySelector<HTMLInputElement>("#gm-cover-url");
+
   if (titleInput) titleInput.value = picked.name;
-  if (platSelect && !platSelect.value && picked.platforms.length) {
-    const firstMatch = picked.platforms[0];
-    if (firstMatch) {
-      if (!Array.from(platSelect.options).some((o) => o.value === firstMatch)) {
-        const opt = document.createElement("option");
-        opt.value = firstMatch;
-        opt.textContent = firstMatch;
-        platSelect.appendChild(opt);
-      }
-      platSelect.value = firstMatch;
-    }
+
+  // Clear stale manual coverUrl so it never silently overrides the new official IGDB cover
+  if (coverInput && coverInput.value.trim()) {
+    coverInput.value = "";
+    showToast("URL de capa manual limpa para exibir a capa oficial do IGDB.", {
+      tone: "info",
+    });
   }
+
+  // Dynamically populate platform select exclusively with this IGDB game's platforms
+  const firstPlat = picked.platforms[0] ?? "";
+  renderPlatformSelect(firstPlat);
+
+  // Smart status default: future release -> wishlist
+  if (!editId && picked.releaseDate && picked.releaseDate > todayIso()) {
+    applyStatusSelection("wishlist", false);
+  }
+
   updateIgdbPreview();
   closeAutocomplete();
+
+  // Enrich full IGDB details (timeToBeat, artworks, similarGames, stores, trailer, etc.)
+  void enrichSelectedIgdbDetails(picked.id);
+}
+
+function applyStatusSelection(nextStatus: GameStatus, userInitiated = true): void {
+  selectedStatus = nextStatus;
+  updateStatusSegmentedUi();
+  if (!dialogEl) return;
+
+  const startEl = dialogEl.querySelector<HTMLInputElement>("#gm-date-start");
+  const endEl = dialogEl.querySelector<HTMLInputElement>("#gm-date-end");
+  const detailsSection = dialogEl.querySelector<HTMLDetailsElement>("#gm-details-section");
+  const today = todayIso();
+
+  if (nextStatus === "playing" && startEl && !startEl.value) {
+    startEl.value = today;
+  }
+  if (nextStatus === "completed" && endEl && !endEl.value) {
+    if (!startEl?.value || today >= startEl.value) {
+      endEl.value = today;
+    }
+    if (userInitiated && detailsSection) {
+      detailsSection.open = true;
+    }
+  }
+  updateDateDuration();
 }
 
 const runIgdbSearch = debounce(async (query: string) => {
-  if (!store.getState().igdbConfigured || query.length < 2) {
+  if (query.length < 2) {
     closeAutocomplete();
     return;
   }
   const signal = acAbort.next();
   renderAutocomplete([], true);
   try {
-    const results = await igdbService.searchGames(query, signal);
+    const res = await igdbService.searchGamesResult(query, signal, 10);
     const currentVal =
       dialogEl?.querySelector<HTMLInputElement>("#gm-title")?.value.trim() ?? "";
     if (currentVal !== query) return;
-    renderAutocomplete(results, false);
+
+    if (!res.ok) {
+      if (res.errorKind === "auth_required") {
+        renderAutocompleteMessage(`
+          <div class="ac-loading" style="flex-direction:column;align-items:flex-start;gap:8px">
+            <span>${icon("user", "", 15)} Faça login para buscar jogos no catálogo IGDB.</span>
+            <button type="button" class="btn-primary btn-sm" data-ac-login="true">
+              Entrar na conta
+            </button>
+          </div>
+        `);
+      } else if (res.errorKind === "rate_limited") {
+        renderAutocompleteMessage(
+          `<div class="ac-loading">${icon("alert", "", 15)}<span>Muitas buscas seguidas no IGDB. Aguarde alguns segundos e tente novamente.</span></div>`,
+        );
+      } else if (res.errorKind === "not_configured") {
+        renderAutocompleteMessage(
+          `<div class="ac-loading">${icon("info", "", 15)}<span>IGDB não configurado no servidor. Você pode cadastrar este jogo manualmente.</span></div>`,
+        );
+      } else {
+        renderAutocompleteMessage(
+          `<div class="ac-loading">${icon("alert", "", 15)}<span>${esc(res.message || "Erro ao consultar o IGDB.")}</span></div>`,
+        );
+      }
+      return;
+    }
+
+    renderAutocomplete(res.data, false);
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") return;
-    closeAutocomplete();
+    renderAutocompleteMessage(
+      `<div class="ac-loading">${icon("alert", "", 15)}<span>Erro de conexão ao buscar no IGDB.</span></div>`,
+    );
   }
-}, 380);
+}, 320);
 
 function setFormBanner(msg: string): void {
   const el = dialogEl?.querySelector<HTMLElement>("#gm-form-banner");
@@ -340,6 +610,34 @@ function refreshTagSelectorDom(): void {
   if (wrap) wrap.innerHTML = renderTagSelectorMarkup();
 }
 
+function computeFormSnapshot(): string {
+  if (!dialogEl) return "";
+  return JSON.stringify({
+    title: dialogEl.querySelector<HTMLInputElement>("#gm-title")?.value.trim() ?? "",
+    platform: dialogEl.querySelector<HTMLSelectElement>("#gm-platform")?.value ?? "",
+    status: selectedStatus,
+    rating: selectedRating,
+    hours: dialogEl.querySelector<HTMLInputElement>("#gm-hours")?.value.trim() ?? "",
+    coverUrl: dialogEl.querySelector<HTMLInputElement>("#gm-cover-url")?.value.trim() ?? "",
+    dateStart: dialogEl.querySelector<HTMLInputElement>("#gm-date-start")?.value ?? "",
+    dateEnd: dialogEl.querySelector<HTMLInputElement>("#gm-date-end")?.value ?? "",
+    notes: dialogEl.querySelector<HTMLTextAreaElement>("#gm-notes")?.value.trim() ?? "",
+    tags: [...selectedTags].sort(),
+    igdbId: selectedIgdb?.id ?? null,
+  });
+}
+
+function isFormDirty(): boolean {
+  return computeFormSnapshot() !== initialSnapshot;
+}
+
+function closeWithoutConfirm(): void {
+  if (!dialogEl) return;
+  bypassCloseGuard = true;
+  closeDialog(dialogEl);
+  bypassCloseGuard = false;
+}
+
 function getGameDialog(): HTMLDialogElement {
   if (dialogEl) return dialogEl;
   dialogEl = ensureDialogMount(
@@ -351,7 +649,7 @@ function getGameDialog(): HTMLDialogElement {
 
   dialogEl.innerHTML = `
     <div class="modal-header">
-      <h1 class="modal-title" id="gm-dialog-title">Adicionar Jogo</h1>
+      <h2 class="modal-title" id="gm-dialog-title">Adicionar Jogo</h2>
       <button type="button" class="modal-close" id="gm-close-btn" aria-label="Fechar formulário">
         ${icon("close", "", 17)}
       </button>
@@ -364,8 +662,8 @@ function getGameDialog(): HTMLDialogElement {
         <div class="form-grid">
           <div class="form-field full">
             <label for="gm-title">
-              Título do Jogo <span class="req-mark" aria-hidden="true">*</span>
-              <span class="igdb-badge" id="gm-igdb-badge" hidden>IGDB ativo</span>
+              Buscar no IGDB ou Título <span class="req-mark" aria-hidden="true">*</span>
+              <span class="igdb-badge" id="gm-igdb-badge" hidden>IGDB</span>
             </label>
             <div class="igdb-field-wrap" id="gm-igdb-wrap">
               <input
@@ -373,7 +671,7 @@ function getGameDialog(): HTMLDialogElement {
                 id="gm-title"
                 name="title"
                 class="form-input"
-                placeholder="Ex: Elden Ring"
+                placeholder="Digite para buscar no IGDB (ex: Elden Ring, Hollow Knight…)"
                 maxlength="200"
                 required
                 autocomplete="off"
@@ -394,6 +692,8 @@ function getGameDialog(): HTMLDialogElement {
             <span class="field-error" id="gm-title-err"></span>
           </div>
 
+          <div class="form-field full" id="gm-duplicate-banner" role="status" hidden></div>
+
           <div class="form-field full">
             <div class="igdb-preview" id="gm-igdb-preview" hidden>
               <img id="gm-igdb-img" src="" alt="" />
@@ -402,36 +702,33 @@ function getGameDialog(): HTMLDialogElement {
                 <div class="igdb-preview-meta" id="gm-igdb-meta"></div>
                 <div class="igdb-preview-genres" id="gm-igdb-genres"></div>
               </div>
-              <button type="button" class="icon-btn del" id="gm-igdb-clear" aria-label="Remover vínculo com IGDB">
+              <button type="button" class="icon-btn del" id="gm-igdb-clear" aria-label="Remover vínculo com IGDB" title="Remover vínculo IGDB">
                 ${icon("close", "", 15)}
               </button>
             </div>
           </div>
 
-          <div class="form-field">
+          <fieldset class="form-fieldset full">
+            <legend class="form-legend">Status</legend>
+            <div class="status-seg" id="gm-status-seg" role="group" aria-label="Status do jogo"></div>
+          </fieldset>
+
+          <div class="form-field full">
             <label for="gm-platform">Plataforma</label>
             <select id="gm-platform" name="platform" class="form-select"></select>
+            <span class="field-hint" id="gm-platform-hint"></span>
           </div>
 
-          <div class="form-field">
-            <label for="gm-status">Status</label>
-            <select id="gm-status" name="status" class="form-select">
-              ${STATUS_ORDER.map(
-                (s) => `<option value="${s}">${esc(STATUS[s].label)}</option>`,
-              ).join("")}
-            </select>
-          </div>
-
-          <fieldset class="form-fieldset">
-            <legend class="form-legend">Nota (0–5)</legend>
+          <fieldset class="form-fieldset" id="gm-rating-field">
+            <legend class="form-legend">Minha nota (0–5)</legend>
             <div class="star-radio-group" id="gm-star-group">
               <div id="gm-stars-host" style="display:inline-flex;align-items:center"></div>
               <button type="button" class="star-clear-btn" id="gm-star-clear" hidden>Limpar</button>
             </div>
           </fieldset>
 
-          <div class="form-field">
-            <label for="gm-hours">Horas Jogadas</label>
+          <div class="form-field" id="gm-hours-field">
+            <label for="gm-hours">Horas jogadas</label>
             <input
               type="number"
               id="gm-hours"
@@ -448,66 +745,81 @@ function getGameDialog(): HTMLDialogElement {
           </div>
 
           <div class="form-field full">
-            <label for="gm-cover-url">URL da Capa <span class="muted">(opcional, https://)</span></label>
-            <input
-              type="url"
-              id="gm-cover-url"
-              name="coverUrl"
-              class="form-input"
-              placeholder="https://exemplo.com/capa.jpg"
-              inputmode="url"
-              aria-describedby="gm-cover-err"
-            />
-            <span class="field-error" id="gm-cover-err"></span>
+            <details class="form-collapsible" id="gm-details-section">
+              <summary>Datas, tags pessoais e notas</summary>
+              <div class="form-collapsible-body">
+                <fieldset class="form-fieldset full" id="gm-dates-field">
+                  <legend class="form-legend">Período de jogo</legend>
+                  <div class="date-pair">
+                    <div>
+                      <label class="date-sub-label" for="gm-date-start">Início</label>
+                      <input type="date" id="gm-date-start" name="dateStart" class="form-input" />
+                    </div>
+                    <div>
+                      <label class="date-sub-label" for="gm-date-end">Fim / Zerado em</label>
+                      <input type="date" id="gm-date-end" name="dateEnd" class="form-input" aria-describedby="gm-date-err" />
+                    </div>
+                  </div>
+                  <span class="field-error" id="gm-date-err"></span>
+                  <div class="date-info" id="gm-date-duration" hidden></div>
+                </fieldset>
+
+                <div class="form-field full">
+                  <label for="gm-tag-new-input">Tags pessoais</label>
+                  <div class="tag-selector" id="gm-tag-selector" role="group" aria-label="Selecionar tags"></div>
+                  <div class="tag-sel-actions">
+                    <input
+                      type="text"
+                      id="gm-tag-new-input"
+                      class="form-input"
+                      placeholder="Nova tag (ex: favorito, platinado, coop…)"
+                      maxlength="28"
+                    />
+                    <button type="button" class="btn-subtle btn-sm" id="gm-tag-new-btn">
+                      ${icon("plus", "", 14)} Criar tag
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-field full">
+                  <label for="gm-notes">Notas pessoais</label>
+                  <textarea
+                    id="gm-notes"
+                    name="notes"
+                    class="form-textarea"
+                    maxlength="10000"
+                    placeholder="Impressões, builds, progresso…"
+                  ></textarea>
+                </div>
+              </div>
+            </details>
           </div>
 
-          <fieldset class="form-fieldset full">
-            <legend class="form-legend">Período de Jogo</legend>
-            <div class="date-pair">
-              <div>
-                <label class="date-sub-label" for="gm-date-start">Início</label>
-                <input type="date" id="gm-date-start" name="dateStart" class="form-input" />
-              </div>
-              <div>
-                <label class="date-sub-label" for="gm-date-end">Fim / Zerado em</label>
-                <input type="date" id="gm-date-end" name="dateEnd" class="form-input" aria-describedby="gm-date-err" />
-              </div>
-            </div>
-            <span class="field-error" id="gm-date-err"></span>
-            <div class="date-info" id="gm-date-duration" hidden></div>
-          </fieldset>
-
           <div class="form-field full">
-            <label for="gm-tag-new-input">Tags Personalizadas</label>
-            <div class="tag-selector" id="gm-tag-selector" role="group" aria-label="Selecionar tags"></div>
-            <div class="tag-sel-actions">
-              <input
-                type="text"
-                id="gm-tag-new-input"
-                class="form-input"
-                placeholder="Nova tag (ex: favorito, soulslike…)"
-                maxlength="28"
-              />
-              <button type="button" class="btn-subtle btn-sm" id="gm-tag-new-btn">
-                ${icon("plus", "", 14)} Criar tag
-              </button>
-            </div>
-          </div>
-
-          <fieldset class="form-fieldset full" id="gm-color-row">
-            <legend class="form-legend">Cor da Capa (quando sem imagem)</legend>
-            <div class="color-swatches" id="gm-color-swatches"></div>
-          </fieldset>
-
-          <div class="form-field full">
-            <label for="gm-notes">Notas Pessoais</label>
-            <textarea
-              id="gm-notes"
-              name="notes"
-              class="form-textarea"
-              maxlength="5000"
-              placeholder="Impressões, builds, progresso…"
-            ></textarea>
+            <details class="form-collapsible" id="gm-advanced-section">
+              <summary>Opções avançadas (URL da capa / cadastro manual)</summary>
+              <div class="form-collapsible-body">
+                <div class="form-field full">
+                  <label for="gm-cover-url">URL da capa personalizada <span class="muted">(somente https://)</span></label>
+                  <input
+                    type="url"
+                    id="gm-cover-url"
+                    name="coverUrl"
+                    class="form-input"
+                    placeholder="https://exemplo.com/capa.jpg"
+                    inputmode="url"
+                    aria-describedby="gm-cover-err"
+                  />
+                  <span class="field-error" id="gm-cover-err"></span>
+                  <span class="field-hint">Opcional. Substitui a capa do IGDB ou define imagem para jogos sem cadastro no IGDB.</span>
+                </div>
+                <div class="form-field full">
+                  <button type="button" class="btn-ghost btn-sm" id="gm-adv-unlink-igdb" hidden>
+                    ${icon("close", "", 14)} Desvincular do IGDB (modo manual)
+                  </button>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
       </div>
@@ -519,24 +831,49 @@ function getGameDialog(): HTMLDialogElement {
     </form>
   `;
 
+  setDialogCloseGuard(dialogEl, async () => {
+    if (bypassCloseGuard || saving) return true;
+    if (acOpen) {
+      closeAutocomplete();
+      return false;
+    }
+    if (!isFormDirty()) return true;
+    return openConfirm({
+      title: "Descartar alterações?",
+      message: "Você tem alterações não salvas neste formulário. Deseja sair sem salvar?",
+      confirmLabel: "Descartar",
+      cancelLabel: "Continuar editando",
+      tone: "danger",
+    });
+  });
+
   bindGameDialogEvents();
   return dialogEl;
+}
+
+function unlinkIgdb(): void {
+  detailsAbort.abort();
+  selectedIgdb = null;
+  const platSelect = dialogEl?.querySelector<HTMLSelectElement>("#gm-platform");
+  renderPlatformSelect(platSelect?.value ?? "");
+  updateIgdbPreview();
 }
 
 function bindGameDialogEvents(): void {
   if (!dialogEl) return;
 
   dialogEl.querySelector("#gm-close-btn")?.addEventListener("click", () => {
-    if (dialogEl) closeDialog(dialogEl);
+    if (dialogEl) void requestCloseDialog(dialogEl);
   });
   dialogEl.querySelector("#gm-cancel-btn")?.addEventListener("click", () => {
-    if (dialogEl) closeDialog(dialogEl);
+    if (dialogEl) void requestCloseDialog(dialogEl);
   });
   dialogEl.addEventListener("close", () => {
     closeAutocomplete();
+    detailsAbort.abort();
   });
 
-  // Title + IGDB autocomplete
+  // Title + IGDB Search-First autocomplete
   const titleInput = dialogEl.querySelector<HTMLInputElement>("#gm-title");
   titleInput?.addEventListener("input", () => {
     const errEl = dialogEl?.querySelector<HTMLElement>("#gm-title-err");
@@ -547,13 +884,20 @@ function bindGameDialogEvents(): void {
       closeAutocomplete();
       return;
     }
-    if (store.getState().igdbConfigured) {
-      runIgdbSearch(q);
-    }
+    runIgdbSearch(q);
   });
 
   titleInput?.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
+    if (!acOpen) return;
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAutocomplete();
+      return;
+    }
+
     if (!acResults.length) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -566,31 +910,57 @@ function bindGameDialogEvents(): void {
     } else if (e.key === "Enter" && acFocusIdx >= 0) {
       e.preventDefault();
       pickAutocomplete(acFocusIdx);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      closeAutocomplete();
     }
   });
 
   dialogEl.querySelector("#gm-igdb-dropdown")?.addEventListener("click", (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-ac-idx]");
+    const target = e.target as HTMLElement;
+    if (target.closest("[data-ac-login]")) {
+      closeAutocomplete();
+      closeWithoutConfirm();
+      openAuthModal("login");
+      return;
+    }
+    const btn = target.closest<HTMLButtonElement>("[data-ac-idx]");
     if (!btn) return;
     pickAutocomplete(Number(btn.dataset.acIdx));
   });
 
   dialogEl.addEventListener("click", (e) => {
-    if (!(e.target as HTMLElement).closest("#gm-igdb-wrap")) {
+    const target = e.target as HTMLElement;
+    if (acOpen && !target.closest("#gm-igdb-wrap")) {
       closeAutocomplete();
+    }
+
+    const replayBtn = target.closest<HTMLButtonElement>("[data-gm-open-replay]");
+    if (replayBtn?.dataset.gmOpenReplay) {
+      const id = replayBtn.dataset.gmOpenReplay;
+      closeWithoutConfirm();
+      openDetailModal(id, { openReplayForm: true });
+      return;
+    }
+
+    const existingBtn = target.closest<HTMLButtonElement>("[data-gm-open-existing]");
+    if (existingBtn?.dataset.gmOpenExisting) {
+      const id = existingBtn.dataset.gmOpenExisting;
+      closeWithoutConfirm();
+      openDetailModal(id);
     }
   });
 
-  dialogEl.querySelector("#gm-igdb-clear")?.addEventListener("click", () => {
-    selectedIgdb = null;
-    updateIgdbPreview();
+  dialogEl.querySelector("#gm-igdb-clear")?.addEventListener("click", unlinkIgdb);
+  dialogEl.querySelector("#gm-adv-unlink-igdb")?.addEventListener("click", unlinkIgdb);
+
+  // Status segmented control
+  dialogEl.querySelector("#gm-status-seg")?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-gm-status]");
+    const next = btn?.dataset.gmStatus as GameStatus | undefined;
+    if (next) {
+      applyStatusSelection(next, true);
+    }
   });
 
-  // Stars radio group
+  // Stars radio group (pointer hover only for mouse to avoid sticky touch highlight)
   const starsHost = dialogEl.querySelector("#gm-stars-host");
   starsHost?.addEventListener("change", (e) => {
     const input = e.target as HTMLInputElement;
@@ -599,11 +969,12 @@ function bindGameDialogEvents(): void {
       updateStarVisuals();
     }
   });
-  starsHost?.addEventListener("mouseover", (e) => {
+  starsHost?.addEventListener("pointerover", (e) => {
+    if ((e as PointerEvent).pointerType === "touch") return;
     const lbl = (e.target as HTMLElement).closest<HTMLElement>(".star-radio-label");
     if (lbl) updateStarVisuals(Number(lbl.dataset.star || 0));
   });
-  starsHost?.addEventListener("mouseleave", () => updateStarVisuals(0));
+  starsHost?.addEventListener("pointerleave", () => updateStarVisuals(0));
 
   dialogEl.querySelector("#gm-star-clear")?.addEventListener("click", () => {
     selectedRating = 0;
@@ -611,14 +982,6 @@ function bindGameDialogEvents(): void {
       ?.querySelectorAll<HTMLInputElement>('input[name="game-rating"]')
       .forEach((r) => (r.checked = false));
     updateStarVisuals();
-  });
-
-  // Color swatches radio group
-  dialogEl.querySelector("#gm-color-swatches")?.addEventListener("change", (e) => {
-    const input = e.target as HTMLInputElement;
-    if (input.name === "game-color") {
-      selectedColorIdx = Number(input.value) || 0;
-    }
   });
 
   // Dates
@@ -661,8 +1024,12 @@ function bindGameDialogEvents(): void {
           : `Tag "${res.tag}" selecionada.`,
         { tone: "success" },
       );
-    } catch {
-      setFormBanner("Tag inválida. Use até 28 caracteres.");
+    } catch (err) {
+      setFormBanner(
+        err instanceof Error
+          ? err.message
+          : "Não foi possível criar a tag. Tente novamente.",
+      );
     }
   };
 
@@ -680,13 +1047,24 @@ function bindGameDialogEvents(): void {
       }
     });
 
-  // Cover URL validation clear on input
-  dialogEl.querySelector<HTMLInputElement>("#gm-cover-url")?.addEventListener("input", (e) => {
-    const input = e.currentTarget as HTMLInputElement;
-    input.removeAttribute("aria-invalid");
-    const errEl = dialogEl?.querySelector<HTMLElement>("#gm-cover-err");
-    if (errEl) errEl.textContent = "";
-  });
+  // Cover URL & hours validation clear on input
+  dialogEl
+    .querySelector<HTMLInputElement>("#gm-cover-url")
+    ?.addEventListener("input", (e) => {
+      const input = e.currentTarget as HTMLInputElement;
+      input.removeAttribute("aria-invalid");
+      const errEl = dialogEl?.querySelector<HTMLElement>("#gm-cover-err");
+      if (errEl) errEl.textContent = "";
+    });
+
+  dialogEl
+    .querySelector<HTMLInputElement>("#gm-hours")
+    ?.addEventListener("input", (e) => {
+      const input = e.currentTarget as HTMLInputElement;
+      input.removeAttribute("aria-invalid");
+      const errEl = dialogEl?.querySelector<HTMLElement>("#gm-hours-err");
+      if (errEl) errEl.textContent = "";
+    });
 
   // Submit form
   dialogEl
@@ -697,7 +1075,6 @@ function bindGameDialogEvents(): void {
 
       const titleEl = dialogEl.querySelector<HTMLInputElement>("#gm-title")!;
       const platEl = dialogEl.querySelector<HTMLSelectElement>("#gm-platform")!;
-      const statusEl = dialogEl.querySelector<HTMLSelectElement>("#gm-status")!;
       const hoursEl = dialogEl.querySelector<HTMLInputElement>("#gm-hours")!;
       const coverEl = dialogEl.querySelector<HTMLInputElement>("#gm-cover-url")!;
       const startEl = dialogEl.querySelector<HTMLInputElement>("#gm-date-start")!;
@@ -725,27 +1102,38 @@ function bindGameDialogEvents(): void {
       }
 
       const rawHours = hoursEl.value.trim();
-      if (rawHours && (Number.isNaN(Number(rawHours)) || Number(rawHours) < 0)) {
-        hoursEl.setAttribute("aria-invalid", "true");
-        hoursErr.textContent = "Informe um valor de horas válido (0 ou maior).";
-        firstInvalid ??= hoursEl;
+      if (rawHours) {
+        const parsedHrs = Number(rawHours);
+        if (Number.isNaN(parsedHrs) || parsedHrs < 0 || parsedHrs > 100000) {
+          hoursEl.setAttribute("aria-invalid", "true");
+          hoursErr.textContent = "Informe um valor de horas entre 0 e 100.000.";
+          firstInvalid ??= hoursEl;
+        }
       }
 
       const rawCover = coverEl.value.trim();
-      let cleanCover: string | undefined;
+      let cleanCover: string | null = null;
       if (rawCover) {
-        const validated = safeUrl(rawCover);
-        if (!validated || !/^https?:\/\//i.test(validated)) {
+        const validated = safeHttpsUrl(rawCover);
+        if (!validated) {
+          const adv = dialogEl.querySelector<HTMLDetailsElement>("#gm-advanced-section");
+          if (adv) adv.open = true;
           coverEl.setAttribute("aria-invalid", "true");
-          coverErr.textContent = "Use uma URL válida começando com https:// ou http://.";
+          coverErr.textContent = "Use uma URL segura começando com https://.";
           firstInvalid ??= coverEl;
         } else {
           cleanCover = validated;
         }
       }
 
-      const rangeCheck = validateDateRange(startEl.value, endEl.value);
+      const isWishlist = selectedStatus === "wishlist";
+      const startVal = isWishlist ? "" : startEl.value.trim();
+      const endVal = isWishlist ? "" : endEl.value.trim();
+
+      const rangeCheck = validateDateRange(startVal, endVal);
       if (!rangeCheck.valid) {
+        const details = dialogEl.querySelector<HTMLDetailsElement>("#gm-details-section");
+        if (details) details.open = true;
         endEl.setAttribute("aria-invalid", "true");
         dateErr.textContent = rangeCheck.error ?? "Datas inválidas.";
         firstInvalid ??= endEl;
@@ -756,20 +1144,9 @@ function bindGameDialogEvents(): void {
         return;
       }
 
-      const payload = {
-        title,
-        platform: platEl.value.trim(),
-        status: statusEl.value as GameStatus,
-        rating: selectedRating,
-        hours: clampHours(rawHours || 0),
-        colorIdx: selectedColorIdx,
-        notes: notesEl.value.trim(),
-        tags: selectedTags.length ? [...selectedTags] : undefined,
-        dateStart: startEl.value || undefined,
-        dateEnd: endEl.value || undefined,
-        coverUrl: cleanCover,
-        igdb: selectedIgdb ?? undefined,
-      };
+      const notesVal = notesEl.value.trim();
+      const hoursVal = isWishlist ? 0 : clampHours(rawHours || 0);
+      const ratingVal = isWishlist ? 0 : selectedRating;
 
       saving = true;
       saveBtn.disabled = true;
@@ -777,12 +1154,39 @@ function bindGameDialogEvents(): void {
 
       try {
         if (editId) {
-          await store.updateGame(editId, payload);
-          closeDialog(dialogEl);
+          // Send explicit null / [] so backend PATCH clears removed optional fields
+          const patch: GameUpdateInput = {
+            title,
+            platform: platEl.value.trim(),
+            status: selectedStatus,
+            rating: ratingVal,
+            hours: hoursVal,
+            notes: notesVal || null,
+            tags: selectedTags.length ? [...selectedTags] : [],
+            dateStart: startVal || null,
+            dateEnd: endVal || null,
+            coverUrl: cleanCover,
+            igdb: selectedIgdb ?? null,
+          };
+          await store.updateGame(editId, patch);
+          closeWithoutConfirm();
           showToast(`"${title}" atualizado!`, { tone: "success" });
         } else {
+          const payload: GameCreateInput = {
+            title,
+            platform: platEl.value.trim(),
+            status: selectedStatus,
+            rating: ratingVal,
+            hours: hoursVal,
+            notes: notesVal,
+            ...(selectedTags.length ? { tags: [...selectedTags] } : {}),
+            ...(startVal ? { dateStart: startVal } : {}),
+            ...(endVal ? { dateEnd: endVal } : {}),
+            ...(cleanCover ? { coverUrl: cleanCover } : {}),
+            ...(selectedIgdb ? { igdb: selectedIgdb } : {}),
+          };
           await store.addGame(payload);
-          closeDialog(dialogEl);
+          closeWithoutConfirm();
           showToast(`"${title}" adicionado à biblioteca!`, { tone: "success" });
         }
       } catch (err) {
@@ -803,11 +1207,14 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
   const dlg = getGameDialog();
   editId = game ? game.id : null;
   selectedRating = game ? game.rating || 0 : 0;
-  selectedColorIdx = game
-    ? game.colorIdx ?? 0
-    : Math.floor(Math.random() * COLORS.length);
   selectedTags = game ? [...(game.tags ?? [])] : [];
   selectedIgdb = game ? game.igdb ?? null : prefill?.igdb ?? null;
+  selectedStatus =
+    game?.status ??
+    prefill?.status ??
+    (prefill?.igdb?.releaseDate && prefill.igdb.releaseDate > todayIso()
+      ? "wishlist"
+      : "playing");
 
   const titleHeading = dlg.querySelector<HTMLElement>("#gm-dialog-title");
   if (titleHeading) {
@@ -818,14 +1225,15 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
   if (igdbBadge) igdbBadge.hidden = !store.getState().igdbConfigured;
 
   const titleEl = dlg.querySelector<HTMLInputElement>("#gm-title")!;
-  const platEl = dlg.querySelector<HTMLSelectElement>("#gm-platform")!;
-  const statusEl = dlg.querySelector<HTMLSelectElement>("#gm-status")!;
   const hoursEl = dlg.querySelector<HTMLInputElement>("#gm-hours")!;
   const coverEl = dlg.querySelector<HTMLInputElement>("#gm-cover-url")!;
   const startEl = dlg.querySelector<HTMLInputElement>("#gm-date-start")!;
   const endEl = dlg.querySelector<HTMLInputElement>("#gm-date-end")!;
   const notesEl = dlg.querySelector<HTMLTextAreaElement>("#gm-notes")!;
   const saveBtn = dlg.querySelector<HTMLButtonElement>("#gm-save-btn")!;
+  const statusSeg = dlg.querySelector<HTMLElement>("#gm-status-seg")!;
+  const detailsSection = dlg.querySelector<HTMLDetailsElement>("#gm-details-section")!;
+  const advSection = dlg.querySelector<HTMLDetailsElement>("#gm-advanced-section")!;
 
   const currentPlatform =
     game?.platform ??
@@ -834,15 +1242,27 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
     "";
 
   titleEl.value = game?.title ?? prefill?.title ?? prefill?.igdb?.name ?? "";
-  platEl.innerHTML = buildPlatformOptions(currentPlatform);
-  platEl.value = currentPlatform;
-  statusEl.value = game?.status ?? prefill?.status ?? "playing";
   hoursEl.value = game && game.hours > 0 ? String(game.hours) : "";
   coverEl.value = game?.coverUrl ?? "";
   startEl.value = game?.dateStart ?? "";
   endEl.value = game?.dateEnd ?? "";
   notesEl.value = game?.notes ?? "";
   saveBtn.textContent = game ? "Salvar alterações" : "Salvar";
+
+  statusSeg.innerHTML = renderStatusSegmentedMarkup();
+  renderPlatformSelect(currentPlatform);
+  updateStatusSegmentedUi();
+
+  // Progressive disclosure defaults
+  const hasSecondaryContent = Boolean(
+    game &&
+      (game.dateStart ||
+        game.dateEnd ||
+        (game.tags && game.tags.length > 0) ||
+        game.notes?.trim()),
+  );
+  detailsSection.open = hasSecondaryContent;
+  advSection.open = Boolean(game?.coverUrl);
 
   // Clear stale errors
   setFormBanner("");
@@ -855,13 +1275,18 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
   if (starsHost) starsHost.innerHTML = renderStarsMarkup();
   updateStarVisuals();
 
-  const swatchesHost = dlg.querySelector("#gm-color-swatches");
-  if (swatchesHost) swatchesHost.innerHTML = renderColorSwatchesMarkup();
-
   refreshTagSelectorDom();
   updateIgdbPreview();
   updateDateDuration();
   closeAutocomplete();
+
+  // Capture clean baseline for dirty-form confirmation guard
+  initialSnapshot = computeFormSnapshot();
+
+  // If prefilled with partial IGDB game, enrich silently
+  if (selectedIgdb?.id && !selectedIgdb.syncedAt) {
+    void enrichSelectedIgdbDetails(selectedIgdb.id);
+  }
 
   openDialog(dlg, "#gm-title");
 }

@@ -6,6 +6,7 @@ import {
   getIsoYear,
   isValidIsoDate,
   parseLocalDate,
+  todayIso,
   toSortableTimestamp,
   validateDateRange,
 } from "../src/utils/dates";
@@ -73,5 +74,13 @@ describe("dates utils", () => {
     expect(formatHours(42)).toBe("42h");
     expect(formatHours(12.5)).toBe("12.5h");
     expect(formatHours(-5)).toBe("0h");
+  });
+
+  it("returns local todayIso in strict YYYY-MM-DD format", () => {
+    const today = todayIso();
+    expect(isValidIsoDate(today)).toBe(true);
+    const now = new Date();
+    const expected = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    expect(today).toBe(expected);
   });
 });

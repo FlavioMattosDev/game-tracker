@@ -4,7 +4,6 @@ import { openAuthModal } from "./components/authModal";
 import { openAddGameModal } from "./components/gameModal";
 import { initMigrationBanner } from "./components/migrationBanner";
 import { openSettingsModal } from "./components/settingsModal";
-import { logout } from "./services/auth";
 import { store, type AppState } from "./state/store";
 import type { PageRoute } from "./types/models";
 import { debounce, isTypingTarget } from "./utils/dom";
@@ -14,16 +13,26 @@ import { showToast } from "./utils/toast";
 import { initCalendarView, renderCalendarView } from "./views/calendar";
 import { initLibraryView, renderLibraryView } from "./views/library";
 import { initListsView, renderListsView } from "./views/lists";
-import { initPassportView, renderPassportView } from "./views/passport";
 import { initStatsView, renderStatsView } from "./views/stats";
 
-const PAGE_SECTIONS: Record<PageRoute, string> = {
+type ActiveRoute = "library" | "calendar" | "lists" | "stats";
+
+const PAGE_SECTIONS: Record<ActiveRoute, string> = {
   library: "library-page",
+  calendar: "calendar-page",
   lists: "lists-page",
   stats: "stats-page",
-  calendar: "calendar-page",
-  passport: "passport-page",
 };
+
+const SEARCH_PLACEHOLDERS: Partial<Record<ActiveRoute, string>> = {
+  library: "Buscar na biblioteca...",
+  lists: "Buscar nas listas...",
+  calendar: "Filtrar lançamentos...",
+};
+
+function resolveActiveRoute(route: PageRoute): ActiveRoute {
+  return route === "passport" ? "stats" : route;
+}
 
 function mountShellIcons(): void {
   mountIconSprite();
@@ -44,8 +53,20 @@ function mountShellIcons(): void {
     .querySelectorAll<HTMLElement>(".page-tab-icon[data-icon]")
     .forEach((el) => {
       const name = el.dataset.icon as IconName | undefined;
-      if (name) el.innerHTML = icon(name, "", 16);
+      if (name) el.innerHTML = icon(name, "", 17);
     });
+}
+
+function updateThemeToggleUi(state: AppState): void {
+  const btn = document.getElementById("btn-theme-toggle");
+  const iconEl = document.getElementById("theme-toggle-icon");
+  if (!btn || !iconEl) return;
+
+  const isDark = state.meta.theme === "dark";
+  iconEl.innerHTML = icon(isDark ? "sun" : "moon", "", 17);
+  const label = isDark ? "Mudar para tema claro" : "Mudar para tema escuro";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
 }
 
 function updateSearchUi(state: AppState): void {
@@ -55,23 +76,32 @@ function updateSearchUi(state: AppState): void {
   const kbd = document.getElementById("search-kbd");
   if (!wrap || !input) return;
 
-  const searchable = state.route === "library" || state.route === "lists";
+  const activeRoute = resolveActiveRoute(state.route);
+  const searchable =
+    activeRoute === "library" ||
+    activeRoute === "lists" ||
+    activeRoute === "calendar";
+
   wrap.classList.toggle("is-hidden", !searchable);
   input.disabled = !searchable;
 
   input.placeholder =
-    state.route === "lists"
-      ? "Buscar nas listas..."
-      : "Buscar na biblioteca...";
+    SEARCH_PLACEHOLDERS[activeRoute] ?? "Buscar na biblioteca...";
 
-  // Sync external clears (e.g. "Limpar filtros" button) without clobbering active typing
-  if (document.activeElement !== input && input.value !== state.filters.search) {
-    input.value = state.filters.search;
+  const routeQuery = store.getRouteSearch(activeRoute);
+  // Sync route switches or external clears without clobbering active typing
+  if (document.activeElement !== input && input.value !== routeQuery) {
+    input.value = routeQuery;
   }
 
   const hasText = input.value.length > 0;
   if (clearBtn) clearBtn.hidden = !hasText;
   if (kbd) kbd.hidden = hasText;
+}
+
+function isAuthMenuOpen(): boolean {
+  const menu = document.getElementById("auth-menu");
+  return Boolean(menu && !menu.hidden);
 }
 
 function closeAuthMenu(restoreFocus = false): void {
@@ -84,13 +114,24 @@ function closeAuthMenu(restoreFocus = false): void {
   }
 }
 
-function toggleAuthMenu(): void {
+function openAuthMenu(focusFirstItem = false): void {
   const menu = document.getElementById("auth-menu");
   const btn = document.getElementById("auth-btn");
   if (!menu || !btn) return;
-  const nextOpen = menu.hidden;
-  menu.hidden = !nextOpen;
-  btn.setAttribute("aria-expanded", String(nextOpen));
+  menu.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+  if (focusFirstItem) {
+    const firstItem = menu.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])');
+    requestAnimationFrame(() => firstItem?.focus());
+  }
+}
+
+function toggleAuthMenu(focusFirstItem = false): void {
+  if (isAuthMenuOpen()) {
+    closeAuthMenu(false);
+  } else {
+    openAuthMenu(focusFirstItem);
+  }
 }
 
 function updateAuthButton(state: AppState): void {
@@ -135,43 +176,53 @@ function updateAuthButton(state: AppState): void {
   if (emailEl) emailEl.textContent = "";
 }
 
-let lastActiveRoute: PageRoute | null = null;
+let lastActiveRoute: ActiveRoute | null = null;
 
 function updateNavigationAndViews(state: AppState): void {
-  document.querySelectorAll<HTMLButtonElement>(".page-tab").forEach((tab) => {
-    const page = tab.dataset.page as PageRoute | undefined;
-    const isActive = page === state.route;
-    tab.classList.toggle("active", isActive);
-    if (isActive) {
-      tab.setAttribute("aria-current", "page");
-      if (lastActiveRoute !== state.route) {
-        tab.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
-      }
-    } else {
-      tab.removeAttribute("aria-current");
-    }
-  });
+  // Redirect legacy #passport route seamlessly to Stats (where Passport now lives)
+  if (state.route === "passport") {
+    store.navigate("stats");
+    return;
+  }
 
-  (Object.entries(PAGE_SECTIONS) as Array<[PageRoute, string]>).forEach(
+  const activeRoute = resolveActiveRoute(state.route);
+
+  // Sync BOTH desktop #page-nav and mobile #bottom-nav tabs
+  document
+    .querySelectorAll<HTMLButtonElement>("#page-nav .page-tab, #bottom-nav .page-tab")
+    .forEach((tab) => {
+      const page = tab.dataset.page as ActiveRoute | undefined;
+      const isActive = page === activeRoute;
+      tab.classList.toggle("active", isActive);
+      if (isActive) {
+        tab.setAttribute("aria-current", "page");
+      } else {
+        tab.removeAttribute("aria-current");
+      }
+    });
+
+  (Object.entries(PAGE_SECTIONS) as Array<[ActiveRoute, string]>).forEach(
     ([route, sectionId]) => {
       const el = document.getElementById(sectionId);
-      if (el) el.hidden = route !== state.route;
+      if (el) el.hidden = route !== activeRoute;
     },
   );
+  const legacyPassport = document.getElementById("passport-page");
+  if (legacyPassport) legacyPassport.hidden = true;
 
-  const routeChanged = lastActiveRoute !== state.route;
-  lastActiveRoute = state.route;
+  const routeChanged = lastActiveRoute !== activeRoute;
+  lastActiveRoute = activeRoute;
 
   if (routeChanged) {
-    if (state.route === "library") renderLibraryView();
-    else if (state.route === "lists") renderListsView();
-    else if (state.route === "stats") renderStatsView(true);
-    else if (state.route === "calendar") renderCalendarView();
-    else if (state.route === "passport") renderPassportView(true);
+    if (activeRoute === "library") renderLibraryView();
+    else if (activeRoute === "lists") renderListsView();
+    else if (activeRoute === "stats") renderStatsView(true);
+    else if (activeRoute === "calendar") renderCalendarView();
   }
 }
 
 function syncShell(state: AppState): void {
+  updateThemeToggleUi(state);
   updateSearchUi(state);
   updateAuthButton(state);
   updateNavigationAndViews(state);
@@ -181,10 +232,21 @@ function wireShellEvents(): void {
   const logoLink = document.getElementById("logo-link");
   logoLink?.addEventListener("click", (e) => {
     e.preventDefault();
+    closeAuthMenu();
     store.navigate("library");
   });
 
-  // Contextual search with debounce + clear button
+  // Theme toggle button in topbar
+  document.getElementById("btn-theme-toggle")?.addEventListener("click", () => {
+    try {
+      window.localStorage.removeItem("gv_theme_auto");
+    } catch {
+      // ignore
+    }
+    void store.toggleTheme();
+  });
+
+  // Contextual search with debounce + clear button (library, lists, calendar)
   const searchInput = document.getElementById("search") as HTMLInputElement | null;
   const clearBtn = document.getElementById("search-clear");
   const kbd = document.getElementById("search-kbd");
@@ -222,14 +284,54 @@ function wireShellEvents(): void {
     store.setSearch("");
   });
 
-  // Auth / Account button & dropdown menu
-  document.getElementById("auth-btn")?.addEventListener("click", () => {
+  // Auth / Account button & accessible dropdown menu
+  const authBtn = document.getElementById("auth-btn");
+  const authMenu = document.getElementById("auth-menu");
+
+  authBtn?.addEventListener("click", () => {
     const { user } = store.getState();
     if (user) {
-      toggleAuthMenu();
+      toggleAuthMenu(true);
     } else {
       closeAuthMenu();
       openAuthModal("login");
+    }
+  });
+
+  authBtn?.addEventListener("keydown", (e) => {
+    const { user } = store.getState();
+    if (!user) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      openAuthMenu(true);
+    }
+  });
+
+  authMenu?.addEventListener("keydown", (e) => {
+    const items = Array.from(
+      authMenu.querySelectorAll<HTMLElement>('[role="menuitem"]:not([disabled])'),
+    );
+    if (!items.length) return;
+    const currentIdx = items.indexOf(document.activeElement as HTMLElement);
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(currentIdx + 1) % items.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(currentIdx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAuthMenu(true);
+    } else if (e.key === "Tab") {
+      closeAuthMenu(false);
     }
   });
 
@@ -239,9 +341,8 @@ function wireShellEvents(): void {
       const btn = e.currentTarget as HTMLButtonElement;
       btn.disabled = true;
       try {
-        await logout();
         closeAuthMenu();
-        await store.refreshFromStorage();
+        await store.logout();
         showToast("Você saiu da conta.", { tone: "info" });
       } catch (err) {
         showToast(
@@ -255,9 +356,8 @@ function wireShellEvents(): void {
 
   // Close account dropdown on outside click
   document.addEventListener("pointerdown", (e) => {
-    const menu = document.getElementById("auth-menu");
     const wrap = document.getElementById("auth-menu-wrap");
-    if (!menu || menu.hidden || !wrap) return;
+    if (!isAuthMenuOpen() || !wrap) return;
     if (e.target instanceof Node && !wrap.contains(e.target)) {
       closeAuthMenu();
     }
@@ -274,22 +374,26 @@ function wireShellEvents(): void {
     openAddGameModal();
   });
 
-  // Page Navigation tabs
-  document.getElementById("page-nav")?.addEventListener("click", (e) => {
+  // Page Navigation tabs (both desktop topbar and mobile bottom bar)
+  const handleNavClick = (e: Event) => {
     const tab = (e.target as HTMLElement).closest<HTMLButtonElement>(".page-tab");
     const page = tab?.dataset.page as PageRoute | undefined;
     if (page) {
       closeAuthMenu();
       store.navigate(page);
     }
-  });
+  };
+  document.getElementById("page-nav")?.addEventListener("click", handleNavClick);
+  document.getElementById("bottom-nav")?.addEventListener("click", handleNavClick);
 
   // Global keyboard shortcuts ("Escape" closes account menu, "/" search, "n" new game)
   document.addEventListener("keydown", (e) => {
-    const authMenu = document.getElementById("auth-menu");
-    if (e.key === "Escape" && authMenu && !authMenu.hidden) {
-      e.preventDefault();
-      closeAuthMenu(true);
+    if (isAuthMenuOpen()) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeAuthMenu(true);
+      }
+      // Block `/` and `n` while account dropdown menu is open
       return;
     }
 
@@ -298,16 +402,13 @@ function wireShellEvents(): void {
     if (document.querySelector("dialog[open]")) return;
 
     if (e.key === "/") {
+      const wrap = document.getElementById("search-wrap");
+      if (!searchInput || !wrap || wrap.classList.contains("is-hidden") || searchInput.disabled) {
+        return;
+      }
       e.preventDefault();
-      const { route } = store.getState();
-      if (route !== "library" && route !== "lists") {
-        store.navigate("library");
-      }
-      if (searchInput) {
-        searchInput.disabled = false;
-        searchInput.focus();
-        searchInput.select();
-      }
+      searchInput.focus();
+      searchInput.select();
       return;
     }
 
@@ -322,13 +423,12 @@ async function bootstrap(): Promise<void> {
   mountShellIcons();
   wireShellEvents();
 
-  // Initialize banner & all views
+  // Initialize banner & all 4 views (Passport is embedded inside Stats)
   initMigrationBanner();
   initLibraryView();
+  initCalendarView();
   initListsView();
   initStatsView();
-  initCalendarView();
-  initPassportView();
 
   store.subscribe((state) => {
     syncShell(state);
@@ -339,15 +439,16 @@ async function bootstrap(): Promise<void> {
   renderLibraryView();
 
   await store.init();
+  store.startAutoSync();
 
   // Ensure active view renders after initialization
   const state = store.getState();
   syncShell(state);
-  if (state.route === "library") renderLibraryView();
-  else if (state.route === "lists") renderListsView();
-  else if (state.route === "stats") renderStatsView(true);
-  else if (state.route === "calendar") renderCalendarView();
-  else if (state.route === "passport") renderPassportView(true);
+  const activeRoute = resolveActiveRoute(state.route);
+  if (activeRoute === "library") renderLibraryView();
+  else if (activeRoute === "lists") renderListsView();
+  else if (activeRoute === "stats") renderStatsView(true);
+  else if (activeRoute === "calendar") renderCalendarView();
 
   // Handle Netlify Identity invite / recovery / auth-required flows
   if (state.pendingInviteToken) {

@@ -2,9 +2,13 @@ import { store } from "../state/store";
 import { icon } from "../utils/icons";
 import { esc } from "../utils/sanitize";
 import { showToast } from "../utils/toast";
+import { openAuthModal } from "./authModal";
 import { closeDialog, ensureDialogMount, openDialog } from "./dialog";
 
 export type SettingsTab = "appearance" | "tags";
+
+type ThemePreference = "dark" | "light" | "auto";
+const THEME_AUTO_KEY = "gv_theme_auto";
 
 const TAB_LIST: Array<{
   id: SettingsTab;
@@ -17,9 +21,55 @@ const TAB_LIST: Array<{
 
 let dialogEl: HTMLDialogElement | null = null;
 let activeTab: SettingsTab = "appearance";
+let igdbSyncing = false;
+let mediaQueryBound = false;
+
+function isAutoThemeEnabled(): boolean {
+  try {
+    return typeof window !== "undefined" && window.localStorage.getItem(THEME_AUTO_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setAutoThemeFlag(enabled: boolean): void {
+  try {
+    if (typeof window === "undefined") return;
+    if (enabled) window.localStorage.setItem(THEME_AUTO_KEY, "1");
+    else window.localStorage.removeItem(THEME_AUTO_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function resolveSystemTheme(): "dark" | "light" {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  }
+  return "dark";
+}
+
+function ensureSystemThemeListener(): void {
+  if (mediaQueryBound || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return;
+  }
+  mediaQueryBound = true;
+  const mq = window.matchMedia("(prefers-color-scheme: light)");
+  mq.addEventListener("change", (e) => {
+    if (isAutoThemeEnabled()) {
+      void store.setTheme(e.matches ? "light" : "dark");
+    }
+  });
+}
+
+function getCurrentThemePref(): ThemePreference {
+  if (isAutoThemeEnabled()) return "auto";
+  return store.getState().meta.theme;
+}
 
 function getSettingsDialog(): HTMLDialogElement {
   if (dialogEl) return dialogEl;
+  ensureSystemThemeListener();
   dialogEl = ensureDialogMount(
     "settings-dialog",
     "gv-dialog gv-dialog--md",
@@ -29,9 +79,10 @@ function getSettingsDialog(): HTMLDialogElement {
 
   dialogEl.innerHTML = `
     <div class="modal-header">
-      <h1 class="modal-title" id="settings-dialog-title">
-        ${icon("settings", "", 20)} Configurações
-      </h1>
+      <h2 class="modal-title" id="settings-dialog-title">
+        ${icon("settings", "", 20)}
+        <span>Configurações</span>
+      </h2>
       <button type="button" class="modal-close" id="cfg-close-btn" aria-label="Fechar configurações">
         ${icon("close", "", 17)}
       </button>
@@ -46,6 +97,7 @@ function getSettingsDialog(): HTMLDialogElement {
           class="cfg-tab"
           id="cfg-tab-${t.id}"
           data-cfg-tab="${t.id}"
+          aria-controls="cfg-panel-${t.id}"
           aria-selected="${t.id === activeTab}"
           tabindex="${t.id === activeTab ? "0" : "-1"}"
         >
@@ -104,23 +156,53 @@ function renderAppearancePanel(): void {
   const panel = dialogEl?.querySelector<HTMLElement>("#cfg-panel-appearance");
   if (!panel) return;
   const st = store.getState();
+  const pref = getCurrentThemePref();
+  const linkedCount = st.games.filter((g) => Boolean(g.igdb?.id)).length;
 
   panel.innerHTML = `
     <div class="cfg-panel-inner">
       <div class="cfg-card">
-        <div class="cfg-card-title">${icon("sparkles", "", 16)} Tema da Interface</div>
-        <p class="cfg-desc">Alterne entre o Modo Escuro clássico do GameVault e o Modo Claro.</p>
+        <div class="cfg-card-title">${icon("sparkles", "", 16)} Tema da interface</div>
+        <p class="cfg-desc">Escolha entre o tema escuro, claro ou automático conforme o sistema operacional.</p>
         <div class="theme-toggle-group" role="radiogroup" aria-label="Tema da interface">
           <label class="theme-choice-pill">
-            <input type="radio" name="cfg-theme" value="dark" class="visually-hidden" ${st.meta.theme === "dark" ? "checked" : ""} />
+            <input type="radio" name="cfg-theme" value="dark" class="visually-hidden" ${pref === "dark" ? "checked" : ""} />
             ${icon("moon", "", 15)}
-            <span>Modo Escuro</span>
+            <span>Escuro</span>
           </label>
           <label class="theme-choice-pill">
-            <input type="radio" name="cfg-theme" value="light" class="visually-hidden" ${st.meta.theme === "light" ? "checked" : ""} />
+            <input type="radio" name="cfg-theme" value="light" class="visually-hidden" ${pref === "light" ? "checked" : ""} />
             ${icon("sun", "", 15)}
-            <span>Modo Claro</span>
+            <span>Claro</span>
           </label>
+          <label class="theme-choice-pill">
+            <input type="radio" name="cfg-theme" value="auto" class="visually-hidden" ${pref === "auto" ? "checked" : ""} />
+            ${icon("compass", "", 15)}
+            <span>Automático</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="cfg-card">
+        <div class="cfg-card-title">${icon("refresh", "", 16)} Catálogo IGDB</div>
+        <p class="cfg-desc">
+          Atualize capas HD, artworks, tempo estimado para zerar, notas e metadados dos seus
+          <strong>${linkedCount}</strong> jogo${linkedCount !== 1 ? "s" : ""} vinculado${linkedCount !== 1 ? "s" : ""} ao IGDB.
+          Seus dados pessoais (status, horas, notas, datas e replays) nunca são alterados.
+        </p>
+        <div>
+          <button
+            type="button"
+            class="btn-subtle btn-sm"
+            id="cfg-igdb-batch-btn"
+            ${igdbSyncing || linkedCount === 0 ? "disabled" : ""}
+          >
+            ${
+              igdbSyncing
+                ? '<progress class="gv-spinner" aria-label="Sincronizando"></progress><span>Atualizando catálogo IGDB…</span>'
+                : `${icon("refresh", "", 15)}<span>Sincronizar biblioteca com IGDB</span>`
+            }
+          </button>
         </div>
       </div>
     </div>
@@ -135,7 +217,7 @@ function renderTagsPanel(): void {
   panel.innerHTML = `
     <div class="cfg-panel-inner">
       <div class="form-field">
-        <label>Suas Tags (${tags.length})</label>
+        <label>Suas tags pessoais (${tags.length})</label>
         <div class="tagmgr-list" id="cfg-tags-list">
           ${
             tags.length
@@ -155,13 +237,13 @@ function renderTagsPanel(): void {
       </div>
 
       <form id="cfg-tag-form" class="form-field" novalidate>
-        <label for="cfg-tag-input">Criar Nova Tag</label>
+        <label for="cfg-tag-input">Criar nova tag</label>
         <div class="tagmgr-create">
           <input
             type="text"
             id="cfg-tag-input"
             class="form-input"
-            placeholder="Ex: favorito, platinado, soulslike…"
+            placeholder="Ex: favorito, platinado, coop…"
             maxlength="28"
           />
           <button type="submit" class="btn-primary btn-sm">
@@ -172,10 +254,54 @@ function renderTagsPanel(): void {
       </form>
 
       <p class="field-hint">
-        Tags criadas aqui ficam disponíveis ao cadastrar ou editar jogos. Remover uma tag desta lista não a remove dos jogos que já a utilizam.
+        Tags pessoais são separadas dos gêneros do IGDB. Remover uma tag aqui também a remove em cascata de todos os jogos que a utilizam.
       </p>
     </div>
   `;
+}
+
+async function handleBatchRefresh(): Promise<void> {
+  if (igdbSyncing) return;
+  igdbSyncing = true;
+  renderAppearancePanel();
+  try {
+    const res = await store.refreshLibraryIgdbMetadata();
+    if (res.errorKind === "auth_required") {
+      showToast("Faça login para sincronizar metadados com o IGDB.", {
+        tone: "warning",
+        action: {
+          label: "Entrar",
+          onClick: () => {
+            if (dialogEl) closeDialog(dialogEl);
+            openAuthModal("login");
+          },
+        },
+      });
+      return;
+    }
+    if (res.errorKind) {
+      showToast(res.message || "Erro ao sincronizar catálogo IGDB.", {
+        tone: "error",
+      });
+      return;
+    }
+    if (res.requested === 0) {
+      showToast("Nenhum jogo vinculado ao IGDB para atualizar.", { tone: "info" });
+      return;
+    }
+    showToast(
+      `Catálogo atualizado: ${res.updated} de ${res.requested} jogo${res.requested !== 1 ? "s" : ""} sincronizado${res.updated !== 1 ? "s" : ""}.`,
+      { tone: "success" },
+    );
+  } catch (err) {
+    showToast(
+      err instanceof Error ? err.message : "Erro ao sincronizar com IGDB.",
+      { tone: "error" },
+    );
+  } finally {
+    igdbSyncing = false;
+    renderAppearancePanel();
+  }
 }
 
 function bindSettingsEvents(): void {
@@ -220,6 +346,12 @@ function bindSettingsEvents(): void {
 
   panelsHost?.addEventListener("click", async (e) => {
     const target = e.target as HTMLElement;
+
+    if (target.closest("#cfg-igdb-batch-btn")) {
+      void handleBatchRefresh();
+      return;
+    }
+
     const delTagBtn = target.closest<HTMLButtonElement>("[data-del-tag]");
     if (!delTagBtn) return;
     const tag = delTagBtn.dataset.delTag;
@@ -227,7 +359,7 @@ function bindSettingsEvents(): void {
     try {
       await store.deleteTag(tag);
       renderTagsPanel();
-      showToast(`Tag "${tag}" removida.`, { tone: "info" });
+      showToast(`Tag "${tag}" removida de sua biblioteca.`, { tone: "info" });
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Erro ao remover tag.", {
         tone: "error",
@@ -238,7 +370,14 @@ function bindSettingsEvents(): void {
   panelsHost?.addEventListener("change", (e) => {
     const input = e.target as HTMLInputElement;
     if (input.name === "cfg-theme") {
-      void store.setTheme(input.value === "light" ? "light" : "dark");
+      const val = input.value as ThemePreference;
+      if (val === "auto") {
+        setAutoThemeFlag(true);
+        void store.setTheme(resolveSystemTheme());
+      } else {
+        setAutoThemeFlag(false);
+        void store.setTheme(val === "light" ? "light" : "dark");
+      }
     }
   });
 

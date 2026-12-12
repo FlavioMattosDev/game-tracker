@@ -17,6 +17,7 @@ import {
   type Settings,
   type User,
 } from "@netlify/identity";
+import { STORAGE_KEYS } from "../config/constants";
 import type { AuthUser } from "../types/models";
 
 export type { AuthEvent, AuthProvider, CallbackResult, Settings };
@@ -200,6 +201,16 @@ export async function logout(): Promise<void> {
     await identityLogout();
   } catch (err) {
     throw toFriendlyAuthError(err);
+  } finally {
+    // Prevent leaking previous user's cached private data on shared devices
+    try {
+      if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+        window.localStorage.removeItem(STORAGE_KEYS.CACHE_V2);
+        window.localStorage.removeItem(STORAGE_KEYS.LOCAL_META);
+      }
+    } catch {
+      // ignore storage errors
+    }
   }
 }
 

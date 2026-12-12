@@ -3,6 +3,8 @@ import {
   applyBackupToDataset,
   buildBackupPayload,
   parseAndValidateBackup,
+  sanitizeGame,
+  sanitizeList,
 } from "../src/services/backup";
 import type { Game, GameList, UserMeta } from "../src/types/models";
 
@@ -89,6 +91,60 @@ describe("backup service", () => {
     expect(list.entries[0].igdbData?.rating).toBe(95);
   });
 
+  it("enforces aligned validation limits, strict https coverUrl, and sanitizes playthroughs", () => {
+    const longListName = "A".repeat(75);
+    const longListDesc = "B".repeat(220);
+    const cleanList = sanitizeList({
+      id: "l-long",
+      name: longListName,
+      description: longListDesc,
+      color: "#10B981",
+    });
+    expect(cleanList?.name.length).toBe(75);
+    expect(cleanList?.description.length).toBe(220);
+
+    const longNotes = "N".repeat(8000);
+    const cleanGame = sanitizeGame({
+      id: "g-pt",
+      title: "Hades",
+      platform: "Nintendo Switch 2",
+      status: "completed",
+      rating: 5,
+      hours: 50,
+      notes: longNotes,
+      coverUrl: "http://insecure.example/cover.jpg", // must be stripped (https only)
+      playthroughs: [
+        {
+          id: "pt-1",
+          platform: "PS5",
+          status: "completed",
+          hours: 22.5,
+          dateStart: "2026-01-10",
+          dateEnd: "2026-01-25",
+          notes: "Replay 100%",
+          createdAt: "2026-01-10T12:00:00.000Z",
+        },
+        {
+          id: "pt-2",
+          platform: "PC",
+          status: "completed",
+          hours: 10,
+          dateStart: "2026-03-01",
+          dateEnd: "2026-02-31", // invalid calendar date -> stripped
+          createdAt: "2026-03-01T12:00:00.000Z",
+        },
+      ],
+      createdAt: 1700000000000,
+    });
+
+    expect(cleanGame).not.toBeNull();
+    expect(cleanGame?.notes.length).toBe(8000);
+    expect(cleanGame?.coverUrl).toBeUndefined();
+    expect(cleanGame?.playthroughs).toHaveLength(2);
+    expect(cleanGame?.playthroughs?.[0].hours).toBe(22.5);
+    expect(cleanGame?.playthroughs?.[1].dateEnd).toBeUndefined();
+  });
+
   it("rejects invalid JSON or missing games array gracefully", () => {
     expect(parseAndValidateBackup("{bad json").ok).toBe(false);
     expect(parseAndValidateBackup(JSON.stringify({ tags: [] })).ok).toBe(false);
@@ -127,7 +183,7 @@ describe("backup service", () => {
     expect(next.meta.seeded).toBe(true);
   });
 
-  it("merges games, tags, and dual-source list entries in merge mode", () => {
+  it("merges games, playthroughs, tags, and dual-source list entries in merge mode", () => {
     const g1: Game = {
       id: "g1",
       title: "Hades",
@@ -138,13 +194,23 @@ describe("backup service", () => {
       colorIdx: 1,
       notes: "",
       tags: ["roguelike"],
+      playthroughs: [
+        {
+          id: "pt-a",
+          platform: "PC",
+          status: "completed",
+          hours: 15,
+          dateEnd: "2024-06-01",
+          createdAt: "2024-06-01T00:00:00.000Z",
+        },
+      ],
       createdAt: 1000,
     };
     const l1: GameList = {
       id: "l1",
       name: "Favorites",
       description: "",
-      color: "#00FF94",
+      color: "#10B981",
       entries: [
         {
           entryKey: "game:g1",
@@ -160,11 +226,25 @@ describe("backup service", () => {
       { games: [g1], tags: ["Roguelike"], lists: [l1], meta: baseMeta },
       {
         games: [
-          { ...g1, hours: 35, tags: ["indie"] },
+          {
+            ...g1,
+            hours: 35,
+            tags: ["indie"],
+            playthroughs: [
+              {
+                id: "pt-b",
+                platform: "Nintendo Switch",
+                status: "completed",
+                hours: 18,
+                dateEnd: "2025-07-01",
+                createdAt: "2025-07-01T00:00:00.000Z",
+              },
+            ],
+          },
           {
             id: "g2",
             title: "Celeste",
-            platform: "Switch",
+            platform: "Nintendo Switch",
             status: "completed",
             rating: 5,
             hours: 12,
@@ -192,11 +272,10 @@ describe("backup service", () => {
     );
 
     expect(next.games).toHaveLength(2);
-    expect(next.games.find((g) => g.id === "g1")?.hours).toBe(35);
-    expect(next.games.find((g) => g.id === "g1")?.tags).toEqual([
-      "roguelike",
-      "indie",
-    ]);
+    const mergedHades = next.games.find((g) => g.id === "g1");
+    expect(mergedHades?.hours).toBe(35);
+    expect(mergedHades?.tags).toEqual(["roguelike", "indie"]);
+    expect(mergedHades?.playthroughs?.map((p) => p.id)).toEqual(["pt-a", "pt-b"]);
     expect(next.tags).toEqual(["Roguelike", "Indie"]);
     expect(next.lists[0].entries.map((e) => e.entryKey)).toEqual([
       "game:g1",

@@ -5,6 +5,7 @@ import {
   esc,
   normalizeTag,
   safeHexColor,
+  safeHttpsUrl,
   safeInitial,
   safeUrl,
 } from "../src/utils/sanitize";
@@ -35,6 +36,16 @@ describe("sanitize utils", () => {
     expect(safeUrl("//evil.example/x.js")).toBeNull();
     expect(safeUrl("https://ok.com/\nnewline")).toBeNull();
     expect(safeUrl("")).toBeNull();
+  });
+
+  it("enforces strictly https:// in safeHttpsUrl", () => {
+    expect(safeHttpsUrl("https://images.igdb.com/cover.jpg")).toBe(
+      "https://images.igdb.com/cover.jpg",
+    );
+    expect(safeHttpsUrl("http://images.igdb.com/cover.jpg")).toBeNull();
+    expect(safeHttpsUrl("/assets/cover.png")).toBeNull();
+    expect(safeHttpsUrl("javascript:alert(1)")).toBeNull();
+    expect(safeHttpsUrl("")).toBeNull();
   });
 
   it("normalizes tags with accent-insensitive dedup key and 28-char limit", () => {

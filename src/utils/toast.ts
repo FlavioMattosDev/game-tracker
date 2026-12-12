@@ -7,10 +7,15 @@ export interface ToastAction {
   onClick: () => void | Promise<void>;
 }
 
+export type ToastDismissReason = "timeout" | "close" | "action" | "manual" | "overflow";
+
 export interface ToastOptions {
   tone?: ToastTone;
   duration?: number;
   action?: ToastAction;
+  onPause?: () => void;
+  onResume?: (remainingMs: number) => void;
+  onDismiss?: (reason: ToastDismissReason) => void;
 }
 
 const TONE_ICONS: Record<ToastTone, IconName> = {
@@ -120,10 +125,13 @@ export function showToast(message: string, options: ToastOptions = {}): () => vo
   let startedAt = Date.now();
   let dismissed = false;
 
-  const dismiss = (restoreFocus = false) => {
+  const dismiss = (reason: ToastDismissReason = "manual", restoreFocus = false) => {
     if (dismissed) return;
     dismissed = true;
-    if (timer !== undefined) window.clearTimeout(timer);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      timer = undefined;
+    }
     const nextSibling = toast.nextElementSibling as HTMLElement | null;
     const prevSibling = toast.previousElementSibling as HTMLElement | null;
     toast.remove();
@@ -134,7 +142,11 @@ export function showToast(message: string, options: ToastOptions = {}): () => vo
       );
       nextBtn?.focus();
     }
+    options.onDismiss?.(reason);
   };
+
+  (toast as HTMLElement & { __gvDismiss?: (r: ToastDismissReason) => void }).__gvDismiss =
+    (r) => dismiss(r, false);
 
   if (options.action) {
     const actionBtn = document.createElement("button");
@@ -142,7 +154,7 @@ export function showToast(message: string, options: ToastOptions = {}): () => vo
     actionBtn.className = "gv-toast-action";
     actionBtn.textContent = options.action.label;
     actionBtn.addEventListener("click", async () => {
-      dismiss();
+      dismiss("action", false);
       await options.action?.onClick();
     });
     toast.appendChild(actionBtn);
@@ -153,13 +165,16 @@ export function showToast(message: string, options: ToastOptions = {}): () => vo
   closeBtn.className = "gv-toast-close";
   closeBtn.setAttribute("aria-label", "Fechar notificação");
   closeBtn.innerHTML = icon("close", "", 15);
-  closeBtn.addEventListener("click", () => dismiss(true));
+  closeBtn.addEventListener("click", () => dismiss("close", true));
   toast.appendChild(closeBtn);
 
-  const startTimer = () => {
-    if (remaining <= 0) return;
+  const startTimer = (isResume = false) => {
+    if (dismissed || remaining <= 0 || timer !== undefined) return;
     startedAt = Date.now();
-    timer = window.setTimeout(() => dismiss(false), remaining);
+    timer = window.setTimeout(() => dismiss("timeout", false), remaining);
+    if (isResume) {
+      options.onResume?.(remaining);
+    }
   };
 
   const pauseTimer = () => {
@@ -167,29 +182,37 @@ export function showToast(message: string, options: ToastOptions = {}): () => vo
       window.clearTimeout(timer);
       timer = undefined;
       remaining = Math.max(800, remaining - (Date.now() - startedAt));
+      options.onPause?.();
     }
   };
 
   toast.addEventListener("mouseenter", pauseTimer);
-  toast.addEventListener("mouseleave", startTimer);
+  toast.addEventListener("mouseleave", () => startTimer(true));
   toast.addEventListener("focusin", pauseTimer);
   toast.addEventListener("focusout", () => {
-    if (!toast.contains(document.activeElement)) startTimer();
+    if (!toast.contains(document.activeElement)) startTimer(true);
   });
 
-  // Cap stack at 4 simultaneous toasts
+  // Cap stack at 4 simultaneous toasts, properly cleaning up evicted timers
   while (stack.childElementCount >= 4) {
-    stack.firstElementChild?.remove();
+    const oldest = stack.firstElementChild as
+      | (HTMLElement & { __gvDismiss?: (r: ToastDismissReason) => void })
+      | null;
+    if (oldest?.__gvDismiss) {
+      oldest.__gvDismiss("overflow");
+    } else {
+      oldest?.remove();
+    }
   }
 
   stack.appendChild(toast);
   showStackPopover(stack);
-  startTimer();
+  startTimer(false);
 
   const announcement = options.action
     ? `${message}. Ação disponível.`
     : message;
   announce(announcement);
 
-  return () => dismiss(false);
+  return () => dismiss("manual", false);
 }

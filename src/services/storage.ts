@@ -22,6 +22,7 @@ import type {
   UserMeta,
   UserMetaPatch,
 } from "../types/models";
+import { validateDateRange } from "../utils/dates";
 import { uid } from "../utils/dom";
 import { normalizeTag, safeHexColor } from "../utils/sanitize";
 import {
@@ -49,6 +50,7 @@ export interface LegacyLocalData {
   tags: string[];
   lists: GameList[];
   hasLegacyIgdbCreds: boolean;
+  source?: "v1" | "v2" | "mixed";
 }
 
 export interface StorageSnapshot {
@@ -235,6 +237,17 @@ interface LocalCacheV2 {
   lists: GameList[];
   meta: UserMeta;
   savedAt: number;
+  /** Cloud user ID that owns this mirror, or null when written in unauthenticated local mode. */
+  ownerUserId?: string | null;
+}
+
+interface PendingRetryOp {
+  key: string;
+  path: string;
+  method: string;
+  body?: string;
+  attempts: number;
+  nextRetryAt: number;
 }
 
 function getInitialTheme(): "dark" | "light" {
@@ -246,6 +259,24 @@ function getInitialTheme(): "dark" | "light" {
     // ignore
   }
   return "dark";
+}
+
+function createEmptyLocalDataset(): {
+  games: Game[];
+  tags: string[];
+  lists: GameList[];
+  meta: UserMeta;
+} {
+  return {
+    games: [],
+    tags: [],
+    lists: [],
+    meta: {
+      ...DEFAULT_META,
+      theme: getInitialTheme(),
+      seeded: true,
+    },
+  };
 }
 
 function loadLocalDataset(): {
@@ -279,12 +310,15 @@ function loadLocalDataset(): {
       seeded: true,
     };
     if (cleaned.removedCount > 0) {
-      persistLocalDataset({
-        games: cleaned.games,
-        tags: cleaned.tags,
-        lists: cleaned.lists,
-        meta,
-      });
+      persistLocalDataset(
+        {
+          games: cleaned.games,
+          tags: cleaned.tags,
+          lists: cleaned.lists,
+          meta,
+        },
+        cached.ownerUserId ?? null,
+      );
     }
     return {
       games: cleaned.games,
@@ -334,7 +368,7 @@ function loadLocalDataset(): {
       lists: cleaned.lists,
       meta,
     };
-    persistLocalDataset(next);
+    persistLocalDataset(next, null);
     return next;
   }
 
@@ -351,22 +385,35 @@ function loadLocalDataset(): {
     lists: [] as GameList[],
     meta,
   };
-  persistLocalDataset(empty);
+  persistLocalDataset(empty, null);
   return empty;
 }
 
-function persistLocalDataset(data: {
-  games: Game[];
-  tags: string[];
-  lists: GameList[];
-  meta: UserMeta;
-}): boolean {
+function persistLocalDataset(
+  data: {
+    games: Game[];
+    tags: string[];
+    lists: GameList[];
+    meta: UserMeta;
+  },
+  ownerUserId: string | null = null,
+): boolean {
   const ok1 = safeWriteJson(STORAGE_KEYS.CACHE_V2, {
     ...data,
     savedAt: Date.now(),
+    ownerUserId,
   } satisfies LocalCacheV2);
   const ok2 = safeWriteJson(STORAGE_KEYS.LOCAL_META, data.meta);
   return ok1 && ok2;
+}
+
+function isRetryableError(err: unknown): boolean {
+  if (err instanceof ConflictError) return false;
+  if (err instanceof ApiRequestError) {
+    return err.status >= 500 || err.status === 408 || err.status === 429;
+  }
+  // Network/fetch failures (TypeError, offline, aborted timeout, etc.)
+  return true;
 }
 
 async function apiFetch<T>(
@@ -408,6 +455,46 @@ async function apiFetch<T>(
   return (await res.json()) as T;
 }
 
+function applyGamePatchLocally(existing: Game, patch: GameUpdateInput): Game {
+  const nextDateStart =
+    patch.dateStart !== undefined ? (patch.dateStart || undefined) : existing.dateStart;
+  const nextDateEnd =
+    patch.dateEnd !== undefined ? (patch.dateEnd || undefined) : existing.dateEnd;
+
+  const dateCheck = validateDateRange(nextDateStart, nextDateEnd);
+  if (!dateCheck.valid) {
+    throw new Error(dateCheck.error || "Data de fim não pode ser anterior à data de início.");
+  }
+
+  const candidate: Record<string, unknown> = {
+    ...existing,
+    title: patch.title !== undefined ? patch.title : existing.title,
+    platform: patch.platform !== undefined ? patch.platform : existing.platform,
+    status: patch.status !== undefined ? patch.status : existing.status,
+    rating: patch.rating !== undefined ? patch.rating : existing.rating,
+    hours: patch.hours !== undefined ? patch.hours : existing.hours,
+    colorIdx: patch.colorIdx !== undefined ? patch.colorIdx : existing.colorIdx,
+    notes: patch.notes !== undefined ? (patch.notes ?? "") : existing.notes,
+    tags: patch.tags !== undefined ? (patch.tags ?? []) : existing.tags,
+    dateStart: nextDateStart,
+    dateEnd: nextDateEnd,
+    coverUrl: patch.coverUrl !== undefined ? (patch.coverUrl || undefined) : existing.coverUrl,
+    igdb: patch.igdb !== undefined ? (patch.igdb ?? undefined) : existing.igdb,
+    playthroughs:
+      patch.playthroughs !== undefined
+        ? (patch.playthroughs ?? [])
+        : existing.playthroughs,
+    id: existing.id,
+    createdAt: existing.createdAt,
+    updatedAt: Date.now(),
+    version: (existing.version ?? 1) + 1,
+  };
+
+  const merged = sanitizeGame(candidate);
+  if (!merged) throw new Error("Dados do jogo inválidos.");
+  return merged;
+}
+
 class StorageAdapter {
   private syncState: SyncState = {
     mode: "local",
@@ -419,6 +506,18 @@ class StorageAdapter {
 
   private listeners = new Set<(state: SyncState) => void>();
   private localData = loadLocalDataset();
+  private currentCloudUserId: string | null = null;
+  private lastCloudUser: AuthUser | null = null;
+  private lastIgdbConfigured = false;
+  private inFlightMutations = 0;
+  private pendingRetries: PendingRetryOp[] = [];
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushingRetries = false;
+  private unsyncedLocalV2: {
+    games: Game[];
+    tags: string[];
+    lists: GameList[];
+  } | null = null;
 
   getSyncState(): SyncState {
     return { ...this.syncState };
@@ -431,41 +530,193 @@ class StorageAdapter {
     };
   }
 
+  hasPendingWrites(): boolean {
+    return this.inFlightMutations > 0 || this.pendingRetries.length > 0;
+  }
+
+  getPendingRetryCount(): number {
+    return this.pendingRetries.length;
+  }
+
   private setSync(patch: Partial<SyncState>): void {
     this.syncState = { ...this.syncState, ...patch };
     const snap = this.getSyncState();
     this.listeners.forEach((fn) => fn(snap));
   }
 
-  private mirrorCloudSnapshot(data: {
-    games: Game[];
-    tags: string[];
-    lists: GameList[];
-    meta: UserMeta;
-  }): void {
+  private mirrorCloudSnapshot(
+    data: {
+      games: Game[];
+      tags: string[];
+      lists: GameList[];
+      meta: UserMeta;
+    },
+    ownerUserId: string | null = this.currentCloudUserId,
+  ): void {
     this.localData = data;
-    persistLocalDataset(data);
+    persistLocalDataset(data, ownerUserId);
+  }
+
+  private captureUnsyncedLocalV2BeforeMirror(cloudUserId: string): void {
+    if (!hasLocalStorage()) return;
+    const cached = safeReadJson<LocalCacheV2 | null>(STORAGE_KEYS.CACHE_V2, null);
+    if (!cached || !Array.isArray(cached.games)) return;
+
+    // Only treat CACHE_V2 as unsynced local data when it was NOT mirrored from a cloud account
+    if (cached.ownerUserId && cached.ownerUserId === cloudUserId) return;
+    if (cached.ownerUserId) return;
+
+    const rawGames = cached.games
+      .map((g, i) => sanitizeGame(g, i))
+      .filter((g): g is Game => g !== null);
+    const rawTags = sanitizeTags(cached.tags);
+    const rawLists = Array.isArray(cached.lists)
+      ? cached.lists
+          .map((l, i) => sanitizeList(l, i))
+          .filter((l): l is GameList => l !== null)
+      : [];
+
+    const cleaned = stripLegacyDemoData(rawGames, rawTags, rawLists);
+    if (cleaned.games.length || cleaned.tags.length || cleaned.lists.length) {
+      this.unsyncedLocalV2 = {
+        games: cleaned.games,
+        tags: cleaned.tags,
+        lists: cleaned.lists,
+      };
+    }
+  }
+
+  private enqueueRetry(op: Omit<PendingRetryOp, "attempts" | "nextRetryAt">): void {
+    const existingIdx = this.pendingRetries.findIndex((p) => p.key === op.key);
+    const entry: PendingRetryOp = {
+      ...op,
+      attempts: 1,
+      nextRetryAt: Date.now() + 2000,
+    };
+    if (existingIdx >= 0) {
+      this.pendingRetries[existingIdx] = entry;
+    } else {
+      this.pendingRetries.push(entry);
+    }
+    this.scheduleRetryFlush();
+  }
+
+  private scheduleRetryFlush(): void {
+    if (this.retryTimer !== null || !this.pendingRetries.length) return;
+    const soonest = Math.min(...this.pendingRetries.map((p) => p.nextRetryAt));
+    const delay = Math.max(250, soonest - Date.now());
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.flushPendingRetries();
+    }, delay);
+  }
+
+  async flushPendingRetries(opts?: { keepalive?: boolean }): Promise<boolean> {
+    if (this.syncState.mode !== "cloud" || !this.pendingRetries.length) {
+      return true;
+    }
+    if (this.flushingRetries && !opts?.keepalive) return false;
+    this.flushingRetries = true;
+
+    try {
+      const remaining: PendingRetryOp[] = [];
+      let allOk = true;
+
+      for (const op of this.pendingRetries) {
+        try {
+          const canKeepalive =
+            Boolean(opts?.keepalive) && (!op.body || op.body.length < 60_000);
+          await apiFetch(op.path, {
+            method: op.method,
+            ...(op.body !== undefined ? { body: op.body } : {}),
+            ...(canKeepalive ? { keepalive: true } : {}),
+          });
+        } catch (err) {
+          if (err instanceof ApiRequestError && !isRetryableError(err)) {
+            // Non-retryable (400/401/404/409): drop op so queue doesn't deadlock
+            continue;
+          }
+          allOk = false;
+          const nextAttempts = op.attempts + 1;
+          const backoffMs = Math.min(60_000, 2000 * Math.pow(2, Math.min(nextAttempts - 1, 5)));
+          remaining.push({
+            ...op,
+            attempts: nextAttempts,
+            nextRetryAt: Date.now() + backoffMs,
+          });
+        }
+      }
+
+      this.pendingRetries = remaining;
+      if (remaining.length === 0) {
+        this.setSync({ status: "synced", lastSyncedAt: Date.now(), lastError: null });
+      } else {
+        this.scheduleRetryFlush();
+      }
+      return allOk;
+    } finally {
+      this.flushingRetries = false;
+    }
+  }
+
+  /**
+   * Clears cached local data, retry queue, and cloud session markers on logout
+   * so no private user data remains visible on shared browsers.
+   */
+  clearLocalCacheOnLogout(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.pendingRetries = [];
+    this.inFlightMutations = 0;
+    this.currentCloudUserId = null;
+    this.lastCloudUser = null;
+    this.lastIgdbConfigured = false;
+    this.unsyncedLocalV2 = null;
+
+    safeRemoveKey(STORAGE_KEYS.CACHE_V2);
+    safeRemoveKey(STORAGE_KEYS.LOCAL_META);
+    this.localData = createEmptyLocalDataset();
+
+    this.setSync({
+      mode: "local",
+      status: "local",
+      lastSyncedAt: null,
+      lastError: null,
+      authRequired: false,
+    });
   }
 
   /**
    * Probes `/api/bootstrap`. Enters cloud mode on 200, flags authRequired on 401,
-   * and falls back cleanly to localStorage when offline or running static preview.
+   * preserves cloud mode on transient 5xx/network errors when already synced,
+   * and falls back cleanly to localStorage on initial offline/static preview boot.
    */
   async bootstrap(): Promise<StorageSnapshot> {
     this.setSync({ status: "loading", lastError: null });
     try {
       const data = await apiFetch<BootstrapResponse>("/api/bootstrap");
       const snapshot = {
-        games: data.games.map((g, i) => sanitizeGame(g, i)).filter((g): g is Game => g !== null),
+        games: data.games
+          .map((g, i) => sanitizeGame(g, i))
+          .filter((g): g is Game => g !== null),
         tags: sanitizeTags(data.tags),
-        lists: data.lists.map((l, i) => sanitizeList(l, i)).filter((l): l is GameList => l !== null),
+        lists: data.lists
+          .map((l, i) => sanitizeList(l, i))
+          .filter((l): l is GameList => l !== null),
         meta: {
           ...DEFAULT_META,
           ...data.meta,
         },
       };
 
-      // Mark mode as cloud before checking legacy localStorage data
+      // Capture any unauthenticated local v2 games BEFORE mirroring cloud data over CACHE_V2
+      this.captureUnsyncedLocalV2BeforeMirror(data.user.id);
+
+      this.currentCloudUserId = data.user.id;
+      this.lastCloudUser = data.user;
+      this.lastIgdbConfigured = Boolean(data.igdbConfigured);
       this.syncState = { ...this.syncState, mode: "cloud" };
 
       // Automatically clean up previously auto-seeded demo games without touching user games
@@ -495,7 +746,7 @@ class StorageAdapter {
         }
       }
 
-      this.mirrorCloudSnapshot(snapshot);
+      this.mirrorCloudSnapshot(snapshot, data.user.id);
       this.setSync({
         mode: "cloud",
         status: "synced",
@@ -512,11 +763,37 @@ class StorageAdapter {
       };
     } catch (err) {
       const isAuth401 = err instanceof ApiRequestError && err.status === 401;
+      const errMessage = isAuth401
+        ? null
+        : err instanceof Error
+          ? err.message
+          : "Erro ao conectar ao servidor.";
+
+      // If already authenticated in cloud mode and hit a transient 5xx/network error,
+      // stay in cloud mode with last known mirrored snapshot rather than silently dropping sync.
+      if (!isAuth401 && this.syncState.mode === "cloud" && this.currentCloudUserId) {
+        this.setSync({
+          mode: "cloud",
+          status: "error",
+          lastError: errMessage,
+          authRequired: false,
+        });
+        return {
+          user: this.lastCloudUser,
+          ...this.localData,
+          igdbConfigured: this.lastIgdbConfigured,
+          mode: "cloud",
+          authRequired: false,
+        };
+      }
+
+      this.currentCloudUserId = null;
+      this.lastCloudUser = null;
       this.localData = loadLocalDataset();
       this.setSync({
         mode: "local",
         status: "local",
-        lastError: isAuth401 ? null : null,
+        lastError: errMessage,
         authRequired: isAuth401,
       });
       return {
@@ -529,7 +806,79 @@ class StorageAdapter {
     }
   }
 
+  /**
+   * Silent background cloud reconciliation. Flushes pending retries first and
+   * never overwrites in-flight local mutations.
+   */
+  async reconcileFromCloud(): Promise<StorageSnapshot | null> {
+    if (this.syncState.mode !== "cloud") return null;
+
+    if (this.pendingRetries.length > 0) {
+      const flushed = await this.flushPendingRetries();
+      if (!flushed) return null;
+    }
+    if (this.hasPendingWrites()) return null;
+
+    try {
+      const data = await apiFetch<BootstrapResponse>("/api/bootstrap");
+      // Guard again in case a mutation started while /api/bootstrap was in flight
+      if (this.hasPendingWrites()) return null;
+
+      const snapshot = {
+        games: data.games
+          .map((g, i) => sanitizeGame(g, i))
+          .filter((g): g is Game => g !== null),
+        tags: sanitizeTags(data.tags),
+        lists: data.lists
+          .map((l, i) => sanitizeList(l, i))
+          .filter((l): l is GameList => l !== null),
+        meta: {
+          ...DEFAULT_META,
+          ...data.meta,
+        },
+      };
+
+      this.currentCloudUserId = data.user.id;
+      this.lastCloudUser = data.user;
+      this.lastIgdbConfigured = Boolean(data.igdbConfigured);
+      this.mirrorCloudSnapshot(snapshot, data.user.id);
+      this.setSync({
+        mode: "cloud",
+        status: "synced",
+        lastSyncedAt: Date.now(),
+        lastError: null,
+        authRequired: false,
+      });
+      return {
+        user: data.user,
+        ...snapshot,
+        igdbConfigured: Boolean(data.igdbConfigured),
+        mode: "cloud",
+        authRequired: false,
+      };
+    } catch (err) {
+      const isAuth401 = err instanceof ApiRequestError && err.status === 401;
+      if (isAuth401) {
+        this.setSync({
+          mode: "local",
+          status: "local",
+          authRequired: true,
+          lastError: null,
+        });
+        return null;
+      }
+      this.setSync({
+        status: "error",
+        lastError: err instanceof Error ? err.message : "Erro ao sincronizar.",
+      });
+      return null;
+    }
+  }
+
   async retrySync(): Promise<StorageSnapshot> {
+    if (this.pendingRetries.length > 0) {
+      await this.flushPendingRetries();
+    }
     return this.bootstrap();
   }
 
@@ -542,25 +891,48 @@ class StorageAdapter {
     if (!clean) throw new Error("Dados do jogo inválidos.");
 
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
+      const body = JSON.stringify(clean);
       try {
         const res = await apiFetch<{ game: Game }>("/api/games", {
           method: "POST",
-          body: JSON.stringify(clean),
+          body,
         });
         this.localData.games = [
           res.game,
           ...this.localData.games.filter((g) => g.id !== res.game.id),
         ];
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return res.game;
       } catch (err) {
+        if (isRetryableError(err)) {
+          const optimistic: Game = { ...clean, version: 1, updatedAt: Date.now() };
+          this.localData.games = [
+            optimistic,
+            ...this.localData.games.filter((g) => g.id !== optimistic.id),
+          ];
+          persistLocalDataset(this.localData, this.currentCloudUserId);
+          this.enqueueRetry({
+            key: `game:upsert:${optimistic.id}`,
+            path: "/api/games",
+            method: "POST",
+            body,
+          });
+          this.setSync({
+            status: "error",
+            lastError: err instanceof Error ? err.message : "Erro ao salvar jogo.",
+          });
+          return optimistic;
+        }
         this.setSync({
           status: "error",
           lastError: err instanceof Error ? err.message : "Erro ao salvar jogo.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
@@ -569,7 +941,7 @@ class StorageAdapter {
       created,
       ...this.localData.games.filter((g) => g.id !== created.id),
     ];
-    if (!persistLocalDataset(this.localData)) {
+    if (!persistLocalDataset(this.localData, null)) {
       throw new Error("Espaço insuficiente no armazenamento local (QuotaExceeded).");
     }
     return created;
@@ -577,19 +949,19 @@ class StorageAdapter {
 
   async updateGame(id: string, patch: GameUpdateInput): Promise<Game> {
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
+      const path = `/api/games/${encodeURIComponent(id)}`;
+      const body = JSON.stringify(patch);
       try {
-        const res = await apiFetch<{ game: Game }>(
-          `/api/games/${encodeURIComponent(id)}`,
-          {
-            method: "PATCH",
-            body: JSON.stringify(patch),
-          },
-        );
+        const res = await apiFetch<{ game: Game }>(path, {
+          method: "PATCH",
+          body,
+        });
         this.localData.games = this.localData.games.map((g) =>
           g.id === id ? res.game : g,
         );
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return res.game;
       } catch (err) {
@@ -598,48 +970,78 @@ class StorageAdapter {
           this.localData.games = this.localData.games.map((g) =>
             g.id === id ? current : g,
           );
-          persistLocalDataset(this.localData);
+          persistLocalDataset(this.localData, this.currentCloudUserId);
           this.setSync({ status: "synced", lastSyncedAt: Date.now() });
           throw err;
+        }
+        if (isRetryableError(err)) {
+          const existing = this.localData.games.find((g) => g.id === id);
+          if (existing) {
+            const optimistic = applyGamePatchLocally(existing, patch);
+            this.localData.games = this.localData.games.map((g) =>
+              g.id === id ? optimistic : g,
+            );
+            persistLocalDataset(this.localData, this.currentCloudUserId);
+            // Retry without stale optimistic version so queued update succeeds cleanly
+            const { version: _v, ...retryPatch } = patch;
+            this.enqueueRetry({
+              key: `game:patch:${id}`,
+              path,
+              method: "PATCH",
+              body: JSON.stringify(retryPatch),
+            });
+            this.setSync({
+              status: "error",
+              lastError: err instanceof Error ? err.message : "Erro ao atualizar jogo.",
+            });
+            return optimistic;
+          }
         }
         this.setSync({
           status: "error",
           lastError: err instanceof Error ? err.message : "Erro ao atualizar jogo.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
     const existing = this.localData.games.find((g) => g.id === id);
     if (!existing) throw new Error("Jogo não encontrado.");
-    const merged = sanitizeGame({
-      ...existing,
-      ...patch,
-      id: existing.id,
-      createdAt: existing.createdAt,
-      updatedAt: Date.now(),
-      version: (existing.version ?? 1) + 1,
-    });
-    if (!merged) throw new Error("Dados do jogo inválidos.");
+    const merged = applyGamePatchLocally(existing, patch);
     this.localData.games = this.localData.games.map((g) =>
       g.id === id ? merged : g,
     );
-    if (!persistLocalDataset(this.localData)) {
+    if (!persistLocalDataset(this.localData, null)) {
       throw new Error("Espaço insuficiente no armazenamento local.");
     }
     return merged;
   }
 
-  async deleteGame(id: string): Promise<void> {
-    if (this.syncState.mode === "cloud") {
-      this.setSync({ status: "saving", lastError: null });
-      try {
-        await apiFetch<{ ok: true; id: string }>(
-          `/api/games/${encodeURIComponent(id)}`,
-          { method: "DELETE" },
+  async deleteGame(id: string, opts?: { keepalive?: boolean }): Promise<void> {
+    const cleanOrphanEntries = (lists: GameList[]) =>
+      lists.map((l) => {
+        const nextEntries = l.entries.filter(
+          (e) => !(e.source === "library" && e.gameId === id),
         );
+        return nextEntries.length === l.entries.length
+          ? l
+          : { ...l, entries: nextEntries, updatedAt: Date.now() };
+      });
+
+    if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
+      this.setSync({ status: "saving", lastError: null });
+      const path = `/api/games/${encodeURIComponent(id)}`;
+      try {
+        await apiFetch<{ ok: true; id: string }>(path, {
+          method: "DELETE",
+          ...(opts?.keepalive ? { keepalive: true } : {}),
+        });
         this.localData.games = this.localData.games.filter((g) => g.id !== id);
-        persistLocalDataset(this.localData);
+        this.localData.lists = cleanOrphanEntries(this.localData.lists);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return;
       } catch (err) {
@@ -648,11 +1050,14 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao remover jogo.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
     this.localData.games = this.localData.games.filter((g) => g.id !== id);
-    persistLocalDataset(this.localData);
+    this.localData.lists = cleanOrphanEntries(this.localData.lists);
+    persistLocalDataset(this.localData, null);
   }
 
   async addTag(
@@ -662,6 +1067,7 @@ class StorageAdapter {
     if (!norm) throw new Error("Tag inválida.");
 
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
       try {
         const res = await apiFetch<{
@@ -673,7 +1079,7 @@ class StorageAdapter {
           body: JSON.stringify({ name: norm.display }),
         });
         this.localData.tags = sanitizeTags(res.tags);
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return { ...res, tags: this.localData.tags };
       } catch (err) {
@@ -682,6 +1088,8 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao criar tag.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
@@ -692,12 +1100,27 @@ class StorageAdapter {
       return { tag: existing, created: false, tags: [...this.localData.tags] };
     }
     this.localData.tags = [...this.localData.tags, norm.display];
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
     return { tag: norm.display, created: true, tags: [...this.localData.tags] };
   }
 
   async deleteTag(name: string): Promise<string[]> {
+    const targetKey = normalizeTag(name)?.key;
+    const stripTagFromGames = (games: Game[]) =>
+      games.map((g) => {
+        if (!g.tags?.length) return g;
+        const filtered = g.tags.filter(
+          (t) => t !== name && (targetKey ? normalizeTag(t)?.key !== targetKey : true),
+        );
+        if (filtered.length === g.tags.length) return g;
+        return {
+          ...g,
+          tags: filtered.length ? filtered : undefined,
+        };
+      });
+
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
       try {
         const res = await apiFetch<{ ok: true; name: string; tags: string[] }>(
@@ -705,7 +1128,8 @@ class StorageAdapter {
           { method: "DELETE" },
         );
         this.localData.tags = sanitizeTags(res.tags);
-        persistLocalDataset(this.localData);
+        this.localData.games = stripTagFromGames(this.localData.games);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return this.localData.tags;
       } catch (err) {
@@ -714,14 +1138,16 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao remover tag.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
-    const targetKey = normalizeTag(name)?.key;
     this.localData.tags = this.localData.tags.filter(
       (t) => t !== name && (targetKey ? normalizeTag(t)?.key !== targetKey : true),
     );
-    persistLocalDataset(this.localData);
+    this.localData.games = stripTagFromGames(this.localData.games);
+    persistLocalDataset(this.localData, null);
     return [...this.localData.tags];
   }
 
@@ -737,46 +1163,74 @@ class StorageAdapter {
     if (!clean) throw new Error("Nome da lista inválido.");
 
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
+      const body = JSON.stringify(clean);
       try {
         const res = await apiFetch<{ list: GameList }>("/api/lists", {
           method: "POST",
-          body: JSON.stringify(clean),
+          body,
         });
         this.localData.lists = [...this.localData.lists, res.list];
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return res.list;
       } catch (err) {
+        if (isRetryableError(err)) {
+          const optimistic: GameList = { ...clean, version: 1, updatedAt: Date.now() };
+          this.localData.lists = [...this.localData.lists, optimistic];
+          persistLocalDataset(this.localData, this.currentCloudUserId);
+          this.enqueueRetry({
+            key: `list:create:${optimistic.id}`,
+            path: "/api/lists",
+            method: "POST",
+            body,
+          });
+          this.setSync({
+            status: "error",
+            lastError: err instanceof Error ? err.message : "Erro ao criar lista.",
+          });
+          return optimistic;
+        }
         this.setSync({
           status: "error",
           lastError: err instanceof Error ? err.message : "Erro ao criar lista.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
     const created: GameList = { ...clean, version: 1, updatedAt: Date.now() };
     this.localData.lists = [...this.localData.lists, created];
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
     return created;
   }
 
   async updateList(id: string, patch: GameListUpdateInput): Promise<GameList> {
+    const cleanPatch: GameListUpdateInput = {
+      ...(patch.name !== undefined ? { name: patch.name.trim().slice(0, 80) } : {}),
+      ...(patch.description !== undefined
+        ? { description: patch.description.trim().slice(0, 240) }
+        : {}),
+      ...(patch.color !== undefined ? { color: safeHexColor(patch.color, LIST_COLORS[0]) } : {}),
+      ...(patch.version !== undefined ? { version: patch.version } : {}),
+    };
+
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
+      const path = `/api/lists/${encodeURIComponent(id)}`;
       try {
-        const res = await apiFetch<{ list: GameList }>(
-          `/api/lists/${encodeURIComponent(id)}`,
-          {
-            method: "PATCH",
-            body: JSON.stringify(patch),
-          },
-        );
+        const res = await apiFetch<{ list: GameList }>(path, {
+          method: "PATCH",
+          body: JSON.stringify(cleanPatch),
+        });
         this.localData.lists = this.localData.lists.map((l) =>
           l.id === id ? res.list : l,
         );
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return res.list;
       } catch (err) {
@@ -785,7 +1239,7 @@ class StorageAdapter {
           this.localData.lists = this.localData.lists.map((l) =>
             l.id === id ? current : l,
           );
-          persistLocalDataset(this.localData);
+          persistLocalDataset(this.localData, this.currentCloudUserId);
           this.setSync({ status: "synced", lastSyncedAt: Date.now() });
           throw err;
         }
@@ -794,6 +1248,8 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao atualizar lista.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
@@ -801,7 +1257,7 @@ class StorageAdapter {
     if (!existing) throw new Error("Lista não encontrada.");
     const updated = sanitizeList({
       ...existing,
-      ...patch,
+      ...cleanPatch,
       id: existing.id,
       entries: existing.entries,
       createdAt: existing.createdAt,
@@ -812,12 +1268,13 @@ class StorageAdapter {
     this.localData.lists = this.localData.lists.map((l) =>
       l.id === id ? updated : l,
     );
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
     return updated;
   }
 
   async deleteList(id: string): Promise<void> {
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
       try {
         await apiFetch<{ ok: true; id: string }>(
@@ -825,7 +1282,7 @@ class StorageAdapter {
           { method: "DELETE" },
         );
         this.localData.lists = this.localData.lists.filter((l) => l.id !== id);
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return;
       } catch (err) {
@@ -834,11 +1291,13 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao excluir lista.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
     this.localData.lists = this.localData.lists.filter((l) => l.id !== id);
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
   }
 
   async addListEntry(listId: string, rawEntry: ListEntry): Promise<GameList> {
@@ -846,6 +1305,7 @@ class StorageAdapter {
     if (!entry) throw new Error("Item da lista inválido.");
 
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
       try {
         const res = await apiFetch<{ list: GameList }>(
@@ -858,7 +1318,7 @@ class StorageAdapter {
         this.localData.lists = this.localData.lists.map((l) =>
           l.id === listId ? res.list : l,
         );
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return res.list;
       } catch (err) {
@@ -867,6 +1327,8 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao adicionar item à lista.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
@@ -881,12 +1343,13 @@ class StorageAdapter {
     this.localData.lists = this.localData.lists.map((l) =>
       l.id === listId ? updated : l,
     );
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
     return updated;
   }
 
   async removeListEntry(listId: string, entryKey: string): Promise<GameList> {
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
       try {
         const res = await apiFetch<{ list: GameList }>(
@@ -896,7 +1359,7 @@ class StorageAdapter {
         this.localData.lists = this.localData.lists.map((l) =>
           l.id === listId ? res.list : l,
         );
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return res.list;
       } catch (err) {
@@ -905,6 +1368,8 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao remover item da lista.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
@@ -918,7 +1383,7 @@ class StorageAdapter {
     this.localData.lists = this.localData.lists.map((l) =>
       l.id === listId ? updated : l,
     );
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
     return updated;
   }
 
@@ -932,22 +1397,48 @@ class StorageAdapter {
     }
 
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
+      const body = JSON.stringify(patch);
       try {
         const res = await apiFetch<{ meta: UserMeta }>("/api/meta", {
           method: "PATCH",
-          body: JSON.stringify(patch),
+          body,
         });
         this.localData.meta = { ...this.localData.meta, ...res.meta };
-        persistLocalDataset(this.localData);
+        persistLocalDataset(this.localData, this.currentCloudUserId);
         this.setSync({ status: "synced", lastSyncedAt: Date.now() });
         return this.localData.meta;
       } catch (err) {
+        if (isRetryableError(err)) {
+          this.localData.meta = {
+            ...this.localData.meta,
+            ...(sanitizeMetaPatch(patch) ?? {}),
+            ...(patch.seeded !== undefined ? { seeded: patch.seeded } : {}),
+            ...(patch.migratedFromLocalAt !== undefined
+              ? { migratedFromLocalAt: patch.migratedFromLocalAt }
+              : {}),
+          };
+          persistLocalDataset(this.localData, this.currentCloudUserId);
+          this.enqueueRetry({
+            key: "meta:patch",
+            path: "/api/meta",
+            method: "PATCH",
+            body,
+          });
+          this.setSync({
+            status: "error",
+            lastError: err instanceof Error ? err.message : "Erro ao salvar preferências.",
+          });
+          return { ...this.localData.meta };
+        }
         this.setSync({
           status: "error",
           lastError: err instanceof Error ? err.message : "Erro ao salvar preferências.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
@@ -959,7 +1450,7 @@ class StorageAdapter {
         ? { migratedFromLocalAt: patch.migratedFromLocalAt }
         : {}),
     };
-    persistLocalDataset(this.localData);
+    persistLocalDataset(this.localData, null);
     return { ...this.localData.meta };
   }
 
@@ -983,6 +1474,7 @@ class StorageAdapter {
     req: BackupImportRequest,
   ): Promise<BackupImportResponse> {
     if (this.syncState.mode === "cloud") {
+      this.inFlightMutations++;
       this.setSync({ status: "saving", lastError: null });
       try {
         const res = await apiFetch<BackupImportResponse>("/api/backup/import", {
@@ -997,12 +1489,14 @@ class StorageAdapter {
           lastError: err instanceof Error ? err.message : "Erro ao importar backup.",
         });
         throw err;
+      } finally {
+        this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
       }
     }
 
     const next = applyBackupToDataset(this.localData, req, req.mode);
     this.localData = next;
-    if (!persistLocalDataset(next)) {
+    if (!persistLocalDataset(next, null)) {
       throw new Error("Espaço insuficiente no armazenamento local.");
     }
     return {
@@ -1017,54 +1511,99 @@ class StorageAdapter {
   }
 
   /**
-   * Detects pre-cloud legacy data stored in browser localStorage.
+   * Detects unsynced local data stored in browser localStorage (both v1 legacy keys
+   * and unauthenticated v2 CACHE_V2 data captured before cloud login).
    */
   detectLegacyLocalData(meta?: UserMeta): LegacyLocalData | null {
     if (!hasLocalStorage()) return null;
     if (this.syncState.mode !== "cloud") return null;
-    if (window.localStorage.getItem(STORAGE_KEYS.MIGRATED_V1)) return null;
-    if (meta?.migratedFromLocalAt) return null;
 
-    const rawGames = safeReadJson<unknown[]>(STORAGE_KEYS.LEGACY_GAMES, []);
-    const rawTags = safeReadJson<unknown[]>(STORAGE_KEYS.LEGACY_TAGS, []);
-    const rawLists = safeReadJson<unknown[]>(STORAGE_KEYS.LEGACY_LISTS, []);
     const hasLegacyIgdbCreds = Boolean(
       window.localStorage.getItem(STORAGE_KEYS.LEGACY_IGDB_CREDS),
     );
 
-    const rawSanitizedGames = rawGames
-      .map((g, i) => sanitizeGame(g, i))
-      .filter((g): g is Game => g !== null);
-    const rawSanitizedTags = sanitizeTags(rawTags);
-    const rawSanitizedLists = rawLists
-      .map((l, i) => sanitizeList(l, i))
-      .filter((l): l is GameList => l !== null);
-
-    const cleaned = stripLegacyDemoData(
-      rawSanitizedGames,
-      rawSanitizedTags,
-      rawSanitizedLists,
+    const v2 = this.unsyncedLocalV2;
+    const hasV2 = Boolean(
+      v2 && (v2.games.length || v2.tags.length || v2.lists.length),
     );
 
-    if (
-      !cleaned.games.length &&
-      !cleaned.tags.length &&
-      !cleaned.lists.length
-    ) {
-      return null;
+    let v1Games: Game[] = [];
+    let v1Tags: string[] = [];
+    let v1Lists: GameList[] = [];
+
+    const v1AlreadyMigrated =
+      Boolean(window.localStorage.getItem(STORAGE_KEYS.MIGRATED_V1)) ||
+      Boolean(meta?.migratedFromLocalAt);
+
+    if (!v1AlreadyMigrated) {
+      const rawGames = safeReadJson<unknown[]>(STORAGE_KEYS.LEGACY_GAMES, []);
+      const rawTags = safeReadJson<unknown[]>(STORAGE_KEYS.LEGACY_TAGS, []);
+      const rawLists = safeReadJson<unknown[]>(STORAGE_KEYS.LEGACY_LISTS, []);
+
+      const cleanedV1 = stripLegacyDemoData(
+        rawGames
+          .map((g, i) => sanitizeGame(g, i))
+          .filter((g): g is Game => g !== null),
+        sanitizeTags(rawTags),
+        rawLists
+          .map((l, i) => sanitizeList(l, i))
+          .filter((l): l is GameList => l !== null),
+      );
+      v1Games = cleanedV1.games;
+      v1Tags = cleanedV1.tags;
+      v1Lists = cleanedV1.lists;
     }
 
+    const hasV1 = Boolean(v1Games.length || v1Tags.length || v1Lists.length);
+    if (!hasV1 && !hasV2) return null;
+
+    if (hasV2 && !hasV1 && v2) {
+      return {
+        games: v2.games,
+        tags: v2.tags,
+        lists: v2.lists,
+        hasLegacyIgdbCreds,
+        source: "v2",
+      };
+    }
+
+    if (hasV1 && !hasV2) {
+      return {
+        games: v1Games,
+        tags: v1Tags,
+        lists: v1Lists,
+        hasLegacyIgdbCreds,
+        source: "v1",
+      };
+    }
+
+    // Merge v1 and unsynced v2 cleanly without duplicates
+    const combined = applyBackupToDataset(
+      {
+        games: v1Games,
+        tags: v1Tags,
+        lists: v1Lists,
+        meta: DEFAULT_META,
+      },
+      {
+        games: v2!.games,
+        tags: v2!.tags,
+        lists: v2!.lists,
+      },
+      "merge",
+    );
+
     return {
-      games: cleaned.games,
-      tags: cleaned.tags,
-      lists: cleaned.lists,
+      games: combined.games,
+      tags: combined.tags,
+      lists: combined.lists,
       hasLegacyIgdbCreds,
+      source: "mixed",
     };
   }
 
   /**
-   * Migrates detected legacy localStorage data to cloud Postgres (merge | replace | ignore).
-   * Keeps legacy keys archived as a safety net and records gv_migrated_v1.
+   * Migrates detected local browser data (v1 and/or unsynced v2) to cloud (merge | replace | ignore).
    */
   async migrateLegacyData(
     mode: BackupImportMode | "ignore",
@@ -1073,6 +1612,7 @@ class StorageAdapter {
     const nowIso = new Date().toISOString();
 
     if (mode === "ignore" || !legacy) {
+      this.unsyncedLocalV2 = null;
       safeWriteJson(STORAGE_KEYS.MIGRATED_V1, {
         status: "ignored",
         at: nowIso,
@@ -1090,6 +1630,7 @@ class StorageAdapter {
       lists: legacy.lists,
     });
 
+    this.unsyncedLocalV2 = null;
     safeWriteJson(STORAGE_KEYS.MIGRATED_V1, {
       status: mode,
       at: nowIso,

@@ -85,7 +85,21 @@ export default async (req: Request, context: Context): Promise<Response> => {
       const tags = await updateUserDoc(user.id, (doc) => {
         const before = doc.tags.length;
         doc.tags = doc.tags.filter((t) => normalizeTagKey(t) !== nameLower);
-        const changed = doc.tags.length !== before;
+        let changed = doc.tags.length !== before;
+
+        // Cascade removal of the deleted tag from all games
+        const now = Date.now();
+        for (const game of doc.games) {
+          if (!game.tags?.length) continue;
+          const remaining = game.tags.filter((t) => normalizeTagKey(t) !== nameLower);
+          if (remaining.length !== game.tags.length) {
+            game.tags = remaining.length ? remaining : undefined;
+            game.updatedAt = now;
+            game.version = (game.version ?? 1) + 1;
+            changed = true;
+          }
+        }
+
         return { doc, result: [...doc.tags], write: changed };
       });
 

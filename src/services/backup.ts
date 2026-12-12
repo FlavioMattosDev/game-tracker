@@ -6,15 +6,17 @@ import type {
   GameList,
   GameStatus,
   ListEntry,
+  Playthrough,
   UserMeta,
 } from "../types/models";
-import { isValidIsoDate, validateDateRange } from "../utils/dates";
+import { isValidIsoDate, todayIso, validateDateRange } from "../utils/dates";
 import { uid } from "../utils/dom";
 import {
   clampHours,
   clampRating,
   normalizeTag,
   safeHexColor,
+  safeHttpsUrl,
   safeUrl,
 } from "../utils/sanitize";
 import { normalizeIgdbGame } from "./igdb";
@@ -35,7 +37,70 @@ export function sanitizeTags(raw: unknown): string[] {
   return out;
 }
 
-export function sanitizeGame(raw: unknown, index = 0): Game | null {
+export function sanitizePlaythrough(raw: unknown): Playthrough | null {
+  if (!raw || typeof raw !== "object") return null;
+  const p = raw as Record<string, unknown>;
+
+  const id =
+    typeof p.id === "string" && p.id.trim()
+      ? p.id.trim().slice(0, 100)
+      : uid();
+
+  const platform =
+    typeof p.platform === "string" ? p.platform.trim().slice(0, 80) : "";
+
+  const status: GameStatus =
+    typeof p.status === "string" && VALID_STATUSES.has(p.status)
+      ? (p.status as GameStatus)
+      : "completed";
+
+  const hours = clampHours(p.hours);
+
+  const dateStart = isValidIsoDate(p.dateStart) ? p.dateStart.trim() : undefined;
+  let dateEnd = isValidIsoDate(p.dateEnd) ? p.dateEnd.trim() : undefined;
+  if (dateStart && dateEnd && !validateDateRange(dateStart, dateEnd).valid) {
+    dateEnd = undefined;
+  }
+
+  const notes =
+    typeof p.notes === "string" && p.notes.trim()
+      ? p.notes.trim().slice(0, 2000)
+      : undefined;
+
+  const createdAt =
+    typeof p.createdAt === "string" &&
+    p.createdAt.trim() &&
+    !Number.isNaN(Date.parse(p.createdAt))
+      ? p.createdAt.trim()
+      : new Date().toISOString();
+
+  return {
+    id,
+    platform,
+    status,
+    hours,
+    ...(dateStart ? { dateStart } : {}),
+    ...(dateEnd ? { dateEnd } : {}),
+    ...(notes ? { notes } : {}),
+    createdAt,
+  };
+}
+
+export function sanitizePlaythroughs(raw: unknown): Playthrough[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: Playthrough[] = [];
+  for (const item of raw) {
+    const clean = sanitizePlaythrough(item);
+    if (!clean || seen.has(clean.id)) continue;
+    seen.add(clean.id);
+    out.push(clean);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+export function sanitizeGame(raw: unknown, _index = 0): Game | null {
   if (!raw || typeof raw !== "object") return null;
   const g = raw as Record<string, unknown>;
 
@@ -53,19 +118,20 @@ export function sanitizeGame(raw: unknown, index = 0): Game | null {
       : "playing";
 
   const platform =
-    typeof g.platform === "string" ? g.platform.trim().slice(0, 60) : "";
+    typeof g.platform === "string" ? g.platform.trim().slice(0, 80) : "";
 
   const rating = clampRating(g.rating);
   const hours = clampHours(g.hours);
 
-  const rawColor =
+  const colorIdx =
     typeof g.colorIdx === "number" && Number.isFinite(g.colorIdx)
-      ? Math.floor(g.colorIdx)
-      : index;
-  const colorIdx = ((rawColor % COLORS.length) + COLORS.length) % COLORS.length;
+      ? (((Math.floor(g.colorIdx) % COLORS.length) + COLORS.length) %
+          COLORS.length)
+      : undefined;
 
-  const notes = typeof g.notes === "string" ? g.notes.trim().slice(0, 5000) : "";
+  const notes = typeof g.notes === "string" ? g.notes.trim().slice(0, 10000) : "";
   const tags = sanitizeTags(g.tags);
+  const playthroughs = sanitizePlaythroughs(g.playthroughs);
 
   const dateStart = isValidIsoDate(g.dateStart) ? g.dateStart.trim() : undefined;
   let dateEnd = isValidIsoDate(g.dateEnd) ? g.dateEnd.trim() : undefined;
@@ -73,7 +139,7 @@ export function sanitizeGame(raw: unknown, index = 0): Game | null {
     dateEnd = undefined;
   }
 
-  const coverUrl = safeUrl(g.coverUrl) ?? undefined;
+  const coverUrl = safeHttpsUrl(g.coverUrl) ?? undefined;
   const igdb = normalizeIgdbGame(g.igdb) ?? undefined;
 
   const createdAt =
@@ -98,13 +164,14 @@ export function sanitizeGame(raw: unknown, index = 0): Game | null {
     status,
     rating,
     hours,
-    colorIdx,
+    ...(colorIdx !== undefined ? { colorIdx } : {}),
     notes,
     ...(tags.length ? { tags } : {}),
     ...(dateStart ? { dateStart } : {}),
     ...(dateEnd ? { dateEnd } : {}),
     ...(coverUrl ? { coverUrl } : {}),
     ...(igdb ? { igdb } : {}),
+    ...(playthroughs.length ? { playthroughs } : {}),
     createdAt,
     ...(updatedAt ? { updatedAt } : {}),
     ...(version ? { version } : {}),
@@ -161,9 +228,10 @@ export function sanitizeListEntry(raw: unknown): ListEntry | null {
       ? { id: rawIgdbId, ...(e.igdbData as Record<string, unknown>) }
       : null,
   );
-  const igdbId = Number.isFinite(rawIgdbId) && rawIgdbId > 0
-    ? Math.floor(rawIgdbId)
-    : igdbData?.id;
+  const igdbId =
+    Number.isFinite(rawIgdbId) && rawIgdbId > 0
+      ? Math.floor(rawIgdbId)
+      : igdbData?.id;
   if (!igdbId) return null;
 
   const title =
@@ -188,13 +256,13 @@ export function sanitizeListEntry(raw: unknown): ListEntry | null {
 export function sanitizeList(raw: unknown, index = 0): GameList | null {
   if (!raw || typeof raw !== "object") return null;
   const l = raw as Record<string, unknown>;
-  const name = typeof l.name === "string" ? l.name.trim().slice(0, 48) : "";
+  const name = typeof l.name === "string" ? l.name.trim().slice(0, 80) : "";
   if (!name) return null;
 
   const id =
     typeof l.id === "string" && l.id.trim() ? l.id.trim().slice(0, 100) : uid();
   const description =
-    typeof l.description === "string" ? l.description.trim().slice(0, 120) : "";
+    typeof l.description === "string" ? l.description.trim().slice(0, 240) : "";
   const color = safeHexColor(
     l.color,
     LIST_COLORS[index % LIST_COLORS.length],
@@ -409,7 +477,7 @@ export function downloadBackupJson(payload: BackupPayloadV2): void {
   });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  const date = new Date().toISOString().slice(0, 10);
+  const date = todayIso();
   a.href = url;
   a.download = `gamevault-backup-${date}.json`;
   document.body.appendChild(a);
@@ -423,6 +491,17 @@ export interface BackupMergeDataset {
   tags: string[];
   lists: GameList[];
   meta: UserMeta;
+}
+
+function mergePlaythroughLists(
+  prev?: Playthrough[],
+  inc?: Playthrough[],
+): Playthrough[] | undefined {
+  const map = new Map<string, Playthrough>();
+  for (const p of prev ?? []) map.set(p.id, p);
+  for (const p of inc ?? []) map.set(p.id, p);
+  const merged = Array.from(map.values());
+  return merged.length ? merged : undefined;
 }
 
 /**
@@ -467,11 +546,18 @@ export function applyBackupToDataset(
           : null;
     if (existingId) {
       const prev = gameMap.get(existingId)!;
+      const mergedTags = sanitizeTags([...(prev.tags ?? []), ...(inc.tags ?? [])]);
+      const mergedPlaythroughs = mergePlaythroughLists(
+        prev.playthroughs,
+        inc.playthroughs,
+      );
       gameMap.set(existingId, {
         ...prev,
         ...inc,
         id: existingId,
-        tags: sanitizeTags([...(prev.tags ?? []), ...(inc.tags ?? [])]),
+        igdb: inc.igdb ?? prev.igdb,
+        ...(mergedTags.length ? { tags: mergedTags } : { tags: undefined }),
+        ...(mergedPlaythroughs ? { playthroughs: mergedPlaythroughs } : {}),
       });
     } else {
       gameMap.set(inc.id, inc);

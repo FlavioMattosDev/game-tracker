@@ -1,5 +1,9 @@
 const wiredDialogs = new WeakSet<HTMLDialogElement>();
 const invokerMap = new WeakMap<HTMLDialogElement, HTMLElement | null>();
+const closeGuardMap = new WeakMap<
+  HTMLDialogElement,
+  () => boolean | Promise<boolean>
+>();
 
 function isPointerOutside(e: PointerEvent, dialog: HTMLDialogElement): boolean {
   const r = dialog.getBoundingClientRect();
@@ -12,12 +16,55 @@ function isPointerOutside(e: PointerEvent, dialog: HTMLDialogElement): boolean {
 }
 
 /**
- * Ensures light-dismiss works on Safari/browsers without native `closedby="any"`
+ * Registers an optional async/sync guard checked when the user attempts to dismiss
+ * a dialog via Escape, backdrop click, or `requestCloseDialog()`.
+ * Return `true` to allow closing, `false` to keep the dialog open.
+ */
+export function setDialogCloseGuard(
+  dialog: HTMLDialogElement,
+  guard: (() => boolean | Promise<boolean>) | null,
+): void {
+  if (guard) {
+    closeGuardMap.set(dialog, guard);
+  } else {
+    closeGuardMap.delete(dialog);
+  }
+}
+
+export async function requestCloseDialog(
+  dialog: HTMLDialogElement,
+  returnValue = "",
+): Promise<boolean> {
+  if (!dialog.open) return true;
+  const guard = closeGuardMap.get(dialog);
+  if (guard) {
+    const ok = await guard();
+    if (!ok) return false;
+  }
+  closeDialog(dialog, returnValue);
+  return true;
+}
+
+/**
+ * Ensures light-dismiss works on Safari/browsers without native `closedby="any"`,
+ * honors registered close guards on Escape/backdrop dismiss,
  * and restores focus cleanly if the browser does not return it.
  */
 export function wireDialog(dialog: HTMLDialogElement): HTMLDialogElement {
   if (wiredDialogs.has(dialog)) return dialog;
   wiredDialogs.add(dialog);
+
+  // Intercept native cancel (Escape or native closedby="any" backdrop dismiss)
+  dialog.addEventListener("cancel", (e) => {
+    const guard = closeGuardMap.get(dialog);
+    if (!guard) return;
+    e.preventDefault();
+    void Promise.resolve(guard()).then((ok) => {
+      if (ok && dialog.open) {
+        dialog.close("");
+      }
+    });
+  });
 
   const supportsClosedBy = "closedBy" in HTMLDialogElement.prototype;
   if (!supportsClosedBy) {
@@ -36,7 +83,7 @@ export function wireDialog(dialog: HTMLDialogElement): HTMLDialogElement {
         isPointerOutside(e, dialog)
       ) {
         pressedOutside = false;
-        dialog.close("");
+        void requestCloseDialog(dialog, "");
       }
     });
   }

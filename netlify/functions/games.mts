@@ -67,6 +67,8 @@ export default async (req: Request, context: Context): Promise<Response> => {
             dateEnd: g.dateEnd,
             coverUrl: g.coverUrl,
             igdb: g.igdb,
+            playthroughs:
+              g.playthroughs && g.playthroughs.length ? g.playthroughs : undefined,
             createdAt: prev?.createdAt ?? g.createdAt ?? now,
             updatedAt: now,
             version: prev ? (prev.version ?? 1) + 1 : 1,
@@ -132,19 +134,31 @@ export default async (req: Request, context: Context): Promise<Response> => {
         }
 
         const nextDateStart =
-          patch.dateStart !== undefined
-            ? patch.dateStart || undefined
-            : existing.dateStart;
+          patch.dateStart === undefined
+            ? existing.dateStart
+            : patch.dateStart || undefined;
         const nextDateEnd =
-          patch.dateEnd !== undefined
-            ? patch.dateEnd || undefined
-            : existing.dateEnd;
+          patch.dateEnd === undefined
+            ? existing.dateEnd
+            : patch.dateEnd || undefined;
         if (nextDateStart && nextDateEnd && nextDateEnd < nextDateStart) {
           return { doc, result: { kind: "invalid_dates" }, write: false };
         }
 
         const nextTags =
-          patch.tags !== undefined ? patch.tags : existing.tags ?? [];
+          patch.tags === undefined
+            ? existing.tags
+            : patch.tags === null || patch.tags.length === 0
+              ? undefined
+              : patch.tags;
+
+        const nextPlaythroughs =
+          patch.playthroughs === undefined
+            ? existing.playthroughs
+            : patch.playthroughs === null || patch.playthroughs.length === 0
+              ? undefined
+              : patch.playthroughs;
+
         const updated: Game = {
           ...existing,
           title: patch.title ?? existing.title,
@@ -152,19 +166,22 @@ export default async (req: Request, context: Context): Promise<Response> => {
           status: patch.status ?? existing.status,
           rating: patch.rating ?? existing.rating,
           hours: patch.hours ?? existing.hours,
-          colorIdx: patch.colorIdx ?? existing.colorIdx,
-          notes: patch.notes ?? existing.notes,
-          tags: nextTags.length ? nextTags : undefined,
+          colorIdx:
+            patch.colorIdx !== undefined ? patch.colorIdx : existing.colorIdx,
+          notes:
+            patch.notes === undefined ? existing.notes : patch.notes ?? "",
+          tags: nextTags,
           dateStart: nextDateStart,
           dateEnd: nextDateEnd,
           coverUrl:
-            patch.coverUrl !== undefined
-              ? patch.coverUrl || undefined
-              : existing.coverUrl,
+            patch.coverUrl === undefined
+              ? existing.coverUrl
+              : patch.coverUrl || undefined,
           igdb:
-            patch.igdb !== undefined
-              ? patch.igdb ?? undefined
-              : existing.igdb,
+            patch.igdb === undefined
+              ? existing.igdb
+              : patch.igdb ?? undefined,
+          playthroughs: nextPlaythroughs,
           updatedAt: Date.now(),
           version: currentVersion + 1,
         };
@@ -195,6 +212,22 @@ export default async (req: Request, context: Context): Promise<Response> => {
         const before = doc.games.length;
         doc.games = doc.games.filter((g) => g.id !== gameId);
         const removed = doc.games.length < before;
+
+        if (removed) {
+          const orphanKey = `game:${gameId}`;
+          const now = Date.now();
+          for (const list of doc.lists) {
+            const prevLen = list.entries.length;
+            list.entries = list.entries.filter(
+              (e) => e.gameId !== gameId && e.entryKey !== orphanKey,
+            );
+            if (list.entries.length !== prevLen) {
+              list.updatedAt = now;
+              list.version = (list.version ?? 1) + 1;
+            }
+          }
+        }
+
         return { doc, result: removed, write: removed };
       });
 
