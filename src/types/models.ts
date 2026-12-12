@@ -116,6 +116,18 @@ export interface IgdbGame {
   platformReleases?: IgdbReleasePlatformDate[];
   /** Epoch ms of last IGDB metadata sync. */
   syncedAt?: number;
+  /** Schema version for filtered artwork selection (v2 excludes logos/alpha/vertical artworks). */
+  artworkSchemaVersion?: number;
+}
+
+export interface NoteImage {
+  id: string;
+  url: string;
+  caption?: string;
+  width?: number;
+  height?: number;
+  sizeBytes?: number;
+  createdAt: string; // ISO-8601 timestamp
 }
 
 export interface Playthrough {
@@ -146,6 +158,8 @@ export interface Game {
   igdb?: IgdbGame;
   /** Multiple playthroughs / replays recorded under a single library game entry. */
   playthroughs?: Playthrough[];
+  /** Personal screenshots attached to the game's notes (stored in Netlify Blobs). */
+  noteImages?: NoteImage[];
   createdAt: number; // epoch ms
   updatedAt?: number; // epoch ms
   version?: number; // optimistic concurrency version (>=1)
@@ -170,6 +184,7 @@ export type GameUpdateInput = {
   coverUrl?: string | null;
   igdb?: IgdbGame | null;
   playthroughs?: Playthrough[] | null;
+  noteImages?: NoteImage[] | null;
   version?: number;
 };
 

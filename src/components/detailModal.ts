@@ -6,8 +6,15 @@ import {
   STATUS_ORDER,
 } from "../config/constants";
 import * as igdbService from "../services/igdb";
+import * as mediaService from "../services/media";
 import { getGameTotalHours, store } from "../state/store";
-import type { Game, GameStatus, IgdbSimilarGame, Playthrough } from "../types/models";
+import type {
+  Game,
+  GameStatus,
+  IgdbSimilarGame,
+  NoteImage,
+  Playthrough,
+} from "../types/models";
 import {
   diffDays,
   formatDateBR,
@@ -34,6 +41,18 @@ let replayFormOpen = false;
 let editingPlaythroughId: string | null = null;
 let refreshingIgdb = false;
 let addingSimilarId: number | null = null;
+let activeTrailerIdx = 0;
+let uploadingNoteImagesCount = 0;
+let noteImageHydrateToken = 0;
+const resolvedNoteImageUrls = new Map<string, string>();
+let pasteListenerBound = false;
+
+interface HeroCandidate {
+  url: string;
+  isCover?: boolean;
+}
+
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{6,20}$/;
 
 const enrichAbort = igdbService.createAbortableController();
 
@@ -54,19 +73,384 @@ function getGameCoverUrl(game: Game): string | null {
   return safeUrl(game.igdb?.cover_url);
 }
 
-function getGameHeroArtworkUrl(game: Game): string | null {
-  const artId = game.igdb?.artworkImageIds?.[0];
-  if (artId) {
-    return igdbService.igdbImageUrl(artId, "720p");
-  }
-  return null;
-}
-
 function getScreenshotIds(game: Game): string[] {
   const ids = game.igdb?.screenshotImageIds?.length
     ? game.igdb.screenshotImageIds
     : game.igdb?.screenshots ?? [];
   return ids.slice(0, 10);
+}
+
+function buildHeroCandidates(
+  game: Game,
+  coverUrl: string | null,
+): HeroCandidate[] {
+  const seen = new Set<string>();
+  const list: HeroCandidate[] = [];
+  const push = (url: string | null | undefined, isCover = false): void => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    list.push({ url, isCover });
+  };
+
+  for (const artId of game.igdb?.artworkImageIds ?? []) {
+    if (artId) push(igdbService.igdbImageUrl(artId, "720p"), false);
+  }
+  for (const ssId of getScreenshotIds(game)) {
+    if (ssId) push(igdbService.igdbImageUrl(ssId, "screenshot_big"), false);
+  }
+  if (coverUrl) {
+    push(coverUrl, true);
+  }
+  return list;
+}
+
+function advanceHeroFallback(img: HTMLImageElement): void {
+  let remaining: HeroCandidate[] = [];
+  try {
+    const raw = img.dataset.heroFallbacks;
+    if (raw) remaining = JSON.parse(raw) as HeroCandidate[];
+  } catch {
+    remaining = [];
+  }
+
+  const next = remaining.shift();
+  if (!next || !next.url) {
+    img.remove();
+    return;
+  }
+
+  img.dataset.heroFallbacks = JSON.stringify(remaining);
+  img.classList.toggle("hero-bg-img--cover", Boolean(next.isCover));
+  img.src = next.url;
+}
+
+function getSanitizedTrailerIds(game: Game): string[] {
+  const raw = game.igdb?.youtubeVideoIds ?? [];
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const id of raw) {
+    const clean = typeof id === "string" ? id.trim() : "";
+    if (clean && YOUTUBE_ID_RE.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      valid.push(clean);
+      if (valid.length >= 5) break;
+    }
+  }
+  return valid;
+}
+
+function renderTrailerPreviewInner(videoId: string, gameTitle: string): string {
+  return `
+    <img
+      class="detail-trailer-thumb"
+      src="https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/hqdefault.jpg"
+      alt="Miniatura do trailer de ${esc(gameTitle)}"
+      loading="lazy"
+      decoding="async"
+    />
+    <div class="detail-trailer-scrim" aria-hidden="true"></div>
+    <a
+      class="detail-trailer-ext"
+      href="https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      <span>Abrir no YouTube</span>
+      ${icon("external-link", "", 12)}
+    </a>
+    <button
+      type="button"
+      class="detail-trailer-play"
+      data-trailer-play="${esc(videoId)}"
+      aria-label="Assistir trailer oficial de ${esc(gameTitle)}"
+    >
+      <span class="detail-trailer-play-circle" aria-hidden="true">${icon("play", "", 22)}</span>
+      <span class="detail-trailer-play-label">Assistir trailer</span>
+    </button>
+  `;
+}
+
+function renderTrailerSection(game: Game): string {
+  const trailerIds = getSanitizedTrailerIds(game);
+  if (!trailerIds.length) return "";
+  const safeIdx = Math.max(0, Math.min(activeTrailerIdx, trailerIds.length - 1));
+  activeTrailerIdx = safeIdx;
+  const activeVideoId = trailerIds[safeIdx];
+
+  return `
+    <div class="detail-trailer-section">
+      <div class="detail-trailer-header">
+        <div class="d-section-label" style="margin-block-end:0">Trailer oficial</div>
+        ${
+          trailerIds.length > 1
+            ? `<div class="detail-trailer-tabs" role="tablist" aria-label="Trailers disponíveis">
+                ${trailerIds
+                  .map(
+                    (vid, idx) => `<button
+                      type="button"
+                      class="detail-trailer-tab${idx === safeIdx ? " is-active" : ""}"
+                      role="tab"
+                      aria-selected="${idx === safeIdx}"
+                      data-trailer-tab="${idx}"
+                      data-trailer-vid="${esc(vid)}"
+                    >Trailer ${idx + 1}</button>`,
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+      </div>
+      <div
+        class="detail-trailer-embed"
+        id="detail-trailer-embed"
+        data-video-id="${esc(activeVideoId)}"
+        data-game-title="${esc(game.title)}"
+      >
+        ${renderTrailerPreviewInner(activeVideoId, game.title)}
+      </div>
+    </div>
+  `;
+}
+
+function cleanupTrailerIframes(): void {
+  if (!dialogEl) return;
+  dialogEl.querySelectorAll(".detail-trailer-iframe").forEach((el) => el.remove());
+}
+
+function renderNoteImagesBlock(game: Game): string {
+  const images = game.noteImages ?? [];
+  const maxImages = mediaService.MAX_NOTE_IMAGES_PER_GAME;
+  const state = store.getState();
+  const isCloudAuth = Boolean(state.user && state.syncMode === "cloud");
+  const atLimit = images.length >= maxImages;
+  const uploading = uploadingNoteImagesCount > 0;
+
+  return `
+    <div class="note-images-block">
+      <div class="note-images-header">
+        <span class="note-images-title">
+          ${icon("image", "", 14)}
+          <span>Prints pessoais</span>
+          <span class="note-images-count tabular">${images.length}/${maxImages}</span>
+        </span>
+        ${
+          isCloudAuth
+            ? `<div>
+                <input
+                  type="file"
+                  id="detail-note-img-input"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  hidden
+                />
+                <button
+                  type="button"
+                  class="btn-subtle btn-sm"
+                  id="detail-note-img-add"
+                  ${uploading || atLimit ? "disabled" : ""}
+                >
+                  ${icon("plus", "", 13)}
+                  <span>${atLimit ? "Limite atingido" : "Adicionar print"}</span>
+                </button>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        uploading
+          ? `<div class="note-images-progress" role="status" aria-live="polite">
+              <progress class="gv-spinner" aria-hidden="true"></progress>
+              <span>Enviando print…${uploadingNoteImagesCount > 1 ? ` (${uploadingNoteImagesCount} restantes)` : ""}</span>
+            </div>`
+          : ""
+      }
+
+      ${
+        images.length > 0
+          ? `<div class="note-images-grid">
+              ${images
+                .map((img, idx) => {
+                  const cachedUrl = resolvedNoteImageUrls.get(img.id) ?? "";
+                  return `<div class="note-image-card${cachedUrl ? "" : " is-loading"}" data-note-img-card="${esc(img.id)}">
+                    <button
+                      type="button"
+                      class="note-image-open"
+                      data-note-img-open="${idx}"
+                      aria-label="Ampliar print ${idx + 1} de ${images.length}"
+                    >
+                      <span class="note-image-skeleton" aria-hidden="true"></span>
+                      <span class="note-image-error-msg" aria-hidden="true">Erro ao carregar</span>
+                      <img
+                        class="note-image-thumb"
+                        data-note-img-id="${esc(img.id)}"
+                        ${cachedUrl ? `src="${esc(cachedUrl)}"` : ""}
+                        alt="${esc(img.caption || `Print pessoal ${idx + 1} de ${game.title}`)}"
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="note-image-del"
+                      data-note-img-del="${esc(img.id)}"
+                      aria-label="Remover print ${idx + 1}"
+                      title="Remover print"
+                    >
+                      ${icon("close", "", 12)}
+                    </button>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        !isCloudAuth
+          ? `<p class="note-images-auth-hint">
+              ${icon("cloud-off", "", 13)}
+              <span>Entre na sua conta para anexar prints na nuvem.</span>
+            </p>`
+          : !atLimit
+            ? `<p class="note-images-hint">
+                ${
+                  images.length === 0
+                    ? `Arraste imagens aqui, clique em <strong>Adicionar print</strong> ou cole com <kbd>Ctrl</kbd>+<kbd>V</kbd>.`
+                    : `Arraste mais imagens aqui ou cole com <kbd>Ctrl</kbd>+<kbd>V</kbd>.`
+                }
+              </p>`
+            : ""
+      }
+    </div>
+  `;
+}
+
+function hydrateNoteImages(images: NoteImage[]): void {
+  if (!dialogEl || !images.length) return;
+  const token = ++noteImageHydrateToken;
+  const root = dialogEl;
+
+  for (const img of images) {
+    if (resolvedNoteImageUrls.has(img.id)) continue;
+    void mediaService
+      .resolveNoteImageUrl(img)
+      .then((objectUrl) => {
+        resolvedNoteImageUrls.set(img.id, objectUrl);
+        if (token !== noteImageHydrateToken || !root.open) return;
+        const imgEl = root.querySelector<HTMLImageElement>(
+          `img[data-note-img-id="${CSS.escape(img.id)}"]`,
+        );
+        const cardEl = root.querySelector<HTMLElement>(
+          `[data-note-img-card="${CSS.escape(img.id)}"]`,
+        );
+        if (imgEl) imgEl.src = objectUrl;
+        if (cardEl) {
+          cardEl.classList.remove("is-loading", "is-error");
+        }
+      })
+      .catch(() => {
+        if (token !== noteImageHydrateToken || !root.open) return;
+        const cardEl = root.querySelector<HTMLElement>(
+          `[data-note-img-card="${CSS.escape(img.id)}"]`,
+        );
+        if (cardEl) {
+          cardEl.classList.remove("is-loading");
+          cardEl.classList.add("is-error");
+        }
+      });
+  }
+}
+
+async function handleNoteImageFiles(files: File[]): Promise<void> {
+  if (!currentGameId || !files.length) return;
+  const gameId = currentGameId;
+  const state = store.getState();
+
+  if (state.syncMode !== "cloud" || !state.user) {
+    showToast("Entre na sua conta para anexar prints na nuvem.", {
+      tone: "warning",
+    });
+    return;
+  }
+
+  const imageFiles = files.filter(
+    (f) => f && f.size > 0 && (!f.type || f.type.startsWith("image/")),
+  );
+  if (!imageFiles.length) {
+    showToast("Selecione ou cole arquivos de imagem (PNG, JPG ou WebP).", {
+      tone: "warning",
+    });
+    return;
+  }
+
+  const currentGame = state.games.find((g) => g.id === gameId);
+  if (!currentGame) return;
+
+  const currentCount = currentGame.noteImages?.length ?? 0;
+  const remaining = Math.max(
+    0,
+    mediaService.MAX_NOTE_IMAGES_PER_GAME - currentCount,
+  );
+  if (remaining <= 0) {
+    showToast(
+      `Limite máximo de ${mediaService.MAX_NOTE_IMAGES_PER_GAME} prints por jogo atingido.`,
+      { tone: "warning" },
+    );
+    return;
+  }
+
+  const queue = imageFiles.slice(0, remaining);
+  if (imageFiles.length > remaining) {
+    showToast(
+      `Apenas ${remaining} ${remaining === 1 ? "print pode ser anexado" : "prints podem ser anexados"} (limite de ${mediaService.MAX_NOTE_IMAGES_PER_GAME}).`,
+      { tone: "info" },
+    );
+  }
+
+  uploadingNoteImagesCount += queue.length;
+  const beforeGame = store.getState().games.find((g) => g.id === gameId);
+  if (beforeGame && currentGameId === gameId && dialogEl?.open) {
+    renderDetailContent(beforeGame, true);
+  }
+
+  let uploadedCount = 0;
+  let lastError: string | null = null;
+
+  for (const file of queue) {
+    try {
+      const uploaded = await store.addNoteImage(gameId, file);
+      uploadedCount += 1;
+      // Prime local map from mediaService cache so thumbnail displays immediately
+      try {
+        const resolved = await mediaService.resolveNoteImageUrl(uploaded);
+        resolvedNoteImageUrls.set(uploaded.id, resolved);
+      } catch {
+        // Will resolve asynchronously during hydrateNoteImages
+      }
+    } catch (err) {
+      lastError =
+        err instanceof Error ? err.message : "Erro ao enviar print.";
+    } finally {
+      uploadingNoteImagesCount = Math.max(0, uploadingNoteImagesCount - 1);
+      const latest = store.getState().games.find((g) => g.id === gameId);
+      if (latest && currentGameId === gameId && dialogEl?.open) {
+        renderDetailContent(latest, true);
+      }
+    }
+  }
+
+  if (uploadedCount > 0) {
+    showToast(
+      uploadedCount === 1
+        ? "Print anexado às notas!"
+        : `${uploadedCount} prints anexados às notas!`,
+      { tone: "success" },
+    );
+  }
+  if (lastError) {
+    showToast(lastError, { tone: "error" });
+  }
 }
 
 function getDynamicPlatformsForGame(game: Game, currentPlatform = ""): string[] {
@@ -408,8 +792,8 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
   const ig = game.igdb;
   const grad = getDeterministicCoverGradient(game.id || game.title);
   const cover = getGameCoverUrl(game);
-  const artwork = getGameHeroArtworkUrl(game);
-  const heroBgUrl = artwork || cover;
+  const heroCandidates = buildHeroCandidates(game, cover);
+  const firstHero = heroCandidates[0] ?? null;
   const statusInfo = STATUS[game.status];
   const lists = store.getState().lists;
   const totalHours = getGameTotalHours(game);
@@ -443,17 +827,24 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
   const daysBetween = diffDays(game.dateStart, game.dateEnd);
 
   const displayScore = ig?.totalRating ?? ig?.rating ?? null;
-  const trailerId = ig?.youtubeVideoIds?.[0] ?? null;
   const websites = (ig?.websites ?? []).filter((w) => Boolean(safeUrl(w.url)));
 
   const hasIgdbZone = Boolean(ig);
 
   dialogEl.innerHTML = `
-    <div class="detail-hero">
-      <div
-        class="hero-bg${artwork ? " hero-bg--artwork" : ""}"
-        style="${heroBgUrl ? `background-image:url('${esc(heroBgUrl)}')` : `background:${grad.bg}`}"
-      ></div>
+    <div class="detail-hero" style="background:${grad.bg}">
+      ${
+        firstHero
+          ? `<img
+              class="hero-bg-img${firstHero.isCover ? " hero-bg-img--cover" : ""}"
+              src="${esc(firstHero.url)}"
+              alt=""
+              aria-hidden="true"
+              decoding="async"
+              data-hero-fallbacks="${esc(JSON.stringify(heroCandidates.slice(1)))}"
+            />`
+          : ""
+      }
       <div class="hero-content">
         ${
           cover
@@ -581,12 +972,13 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
 
         <div>
           <div class="d-section-label">Notas pessoais</div>
-          <div class="d-notes-box">
+          <div class="d-notes-box note-images-dropzone" id="detail-notes-dropzone">
             ${
               game.notes?.trim()
                 ? `<div class="detail-notes-val">${esc(game.notes)}</div>`
                 : `<div class="detail-notes-empty">Sem notas pessoais ainda.</div>`
             }
+            ${renderNoteImagesBlock(game)}
           </div>
         </div>
 
@@ -675,23 +1067,7 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
                   : ""
               }
 
-              ${
-                trailerId
-                  ? `<div>
-                      <div class="d-section-label">Trailer oficial</div>
-                      <a
-                        class="detail-trailer-card"
-                        href="https://www.youtube.com/watch?v=${encodeURIComponent(trailerId)}"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        ${icon("video", "", 18)}
-                        <span>Assistir trailer no YouTube</span>
-                        ${icon("external-link", "", 14)}
-                      </a>
-                    </div>`
-                  : ""
-              }
+              ${renderTrailerSection(game)}
 
               ${
                 ssIds.length
@@ -721,13 +1097,18 @@ function renderDetailContent(game: Game, preserveViewport = false): void {
   if (saved) {
     restoreFocusAndScroll(saved);
   }
+
+  hydrateNoteImages(game.noteImages ?? []);
 }
 
 async function autoEnrichGameIfNeeded(game: Game, force = false): Promise<void> {
   const igdbId = game.igdb?.id;
   if (!igdbId) return;
   const needsEnrich =
-    force || !game.igdb?.syncedAt || game.igdb?.timeToBeat === undefined;
+    force ||
+    !game.igdb?.syncedAt ||
+    game.igdb?.timeToBeat === undefined ||
+    game.igdb?.artworkSchemaVersion !== 2;
   if (!needsEnrich) return;
   if (!force && !store.getState().user) return;
 
@@ -760,7 +1141,12 @@ async function autoEnrichGameIfNeeded(game: Game, force = false): Promise<void> 
       };
       const updated = await store.updateGame(game.id, { igdb: mergedIgdb });
       if (currentGameId === game.id && dialogEl?.open) {
-        renderDetailContent(updated, true);
+        const hasActiveTrailer = Boolean(
+          dialogEl.querySelector(".detail-trailer-iframe"),
+        );
+        if (force || !hasActiveTrailer) {
+          renderDetailContent(updated, true);
+        }
       }
       if (force) {
         showToast("Ficha IGDB atualizada!", { tone: "success" });
@@ -845,6 +1231,36 @@ function getDetailDialog(): HTMLDialogElement {
     "gv-dialog gv-dialog--lg",
     "detail-dialog-title",
     "any",
+  );
+
+  // Hero banner fallback cascade (capture phase; no inline onerror)
+  dialogEl.addEventListener(
+    "error",
+    (e) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLImageElement &&
+        target.classList.contains("hero-bg-img")
+      ) {
+        advanceHeroFallback(target);
+      }
+    },
+    true,
+  );
+
+  dialogEl.addEventListener(
+    "load",
+    (e) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLImageElement &&
+        target.classList.contains("hero-bg-img") &&
+        (target.naturalWidth < 120 || target.naturalHeight < 60)
+      ) {
+        advanceHeroFallback(target);
+      }
+    },
+    true,
   );
 
   dialogEl.addEventListener("click", async (e) => {
@@ -1019,9 +1435,11 @@ function getDetailDialog(): HTMLDialogElement {
       const targetId = simOpenBtn.dataset.simOpen;
       const targetGame = store.getState().games.find((g) => g.id === targetId);
       if (targetGame) {
+        cleanupTrailerIframes();
         currentGameId = targetGame.id;
         replayFormOpen = false;
         editingPlaythroughId = null;
+        activeTrailerIdx = 0;
         renderDetailContent(targetGame, false);
         void autoEnrichGameIfNeeded(targetGame, false);
       }
@@ -1038,6 +1456,113 @@ function getDetailDialog(): HTMLDialogElement {
       return;
     }
 
+    const trailerPlayBtn = target.closest<HTMLButtonElement>("[data-trailer-play]");
+    if (trailerPlayBtn?.dataset.trailerPlay) {
+      const videoId = trailerPlayBtn.dataset.trailerPlay;
+      const embedBox = dialogEl.querySelector<HTMLElement>("#detail-trailer-embed");
+      if (embedBox && YOUTUBE_ID_RE.test(videoId)) {
+        const gameTitle = embedBox.dataset.gameTitle || "Jogo";
+        embedBox.innerHTML = `<iframe
+          class="detail-trailer-iframe"
+          src="https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0"
+          title="Trailer oficial de ${esc(gameTitle)}"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+          allowfullscreen
+          referrerpolicy="strict-origin-when-cross-origin"
+        ></iframe>`;
+      }
+      return;
+    }
+
+    const trailerTabBtn = target.closest<HTMLButtonElement>("[data-trailer-tab]");
+    if (trailerTabBtn?.dataset.trailerVid) {
+      const nextIdx = Number(trailerTabBtn.dataset.trailerTab || 0);
+      const nextVid = trailerTabBtn.dataset.trailerVid;
+      if (YOUTUBE_ID_RE.test(nextVid)) {
+        activeTrailerIdx = Number.isFinite(nextIdx) ? nextIdx : 0;
+        cleanupTrailerIframes();
+        dialogEl
+          .querySelectorAll<HTMLButtonElement>("[data-trailer-tab]")
+          .forEach((tab) => {
+            const isSel = tab === trailerTabBtn;
+            tab.classList.toggle("is-active", isSel);
+            tab.setAttribute("aria-selected", String(isSel));
+          });
+        const embedBox = dialogEl.querySelector<HTMLElement>("#detail-trailer-embed");
+        if (embedBox) {
+          const gameTitle = embedBox.dataset.gameTitle || "Jogo";
+          embedBox.dataset.videoId = nextVid;
+          embedBox.innerHTML = renderTrailerPreviewInner(nextVid, gameTitle);
+        }
+      }
+      return;
+    }
+
+    if (target.closest("#detail-note-img-add")) {
+      dialogEl.querySelector<HTMLInputElement>("#detail-note-img-input")?.click();
+      return;
+    }
+
+    const noteImgDelBtn = target.closest<HTMLButtonElement>("[data-note-img-del]");
+    if (noteImgDelBtn?.dataset.noteImgDel) {
+      const imageId = noteImgDelBtn.dataset.noteImgDel;
+      const confirmed = await openConfirm({
+        title: "Remover print?",
+        message: "Deseja remover este print anexado às notas pessoais?",
+        confirmLabel: "Remover",
+        cancelLabel: "Cancelar",
+        tone: "danger",
+      });
+      if (!confirmed || !currentGameId) return;
+      try {
+        await store.removeNoteImage(currentGameId, imageId);
+        resolvedNoteImageUrls.delete(imageId);
+        const latest = store.getState().games.find((g) => g.id === currentGameId);
+        if (latest && dialogEl?.open) {
+          renderDetailContent(latest, true);
+        }
+        showToast("Print removido.", { tone: "info" });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Erro ao remover print.",
+          { tone: "error" },
+        );
+      }
+      return;
+    }
+
+    const noteImgOpenBtn = target.closest<HTMLButtonElement>("[data-note-img-open]");
+    if (noteImgOpenBtn) {
+      const clickedIdx = Number(noteImgOpenBtn.dataset.noteImgOpen || 0);
+      const game = store.getState().games.find((g) => g.id === currentGameId);
+      const imgs = game?.noteImages ?? [];
+      if (!imgs.length) return;
+      const resolvedList: string[] = [];
+      let mappedIdx = 0;
+      for (let i = 0; i < imgs.length; i += 1) {
+        const img = imgs[i];
+        let url = resolvedNoteImageUrls.get(img.id);
+        if (!url) {
+          try {
+            url = await mediaService.resolveNoteImageUrl(img);
+            resolvedNoteImageUrls.set(img.id, url);
+          } catch {
+            continue;
+          }
+        }
+        if (i === clickedIdx) {
+          mappedIdx = resolvedList.length;
+        }
+        resolvedList.push(url);
+      }
+      if (resolvedList.length) {
+        openLightbox(resolvedList, mappedIdx);
+      } else {
+        showToast("Não foi possível abrir o print.", { tone: "error" });
+      }
+      return;
+    }
+
     const ssBtn = target.closest<HTMLButtonElement>("[data-ss-idx]");
     if (ssBtn) {
       openLightbox(screenshotHugeUrls, Number(ssBtn.dataset.ssIdx || 0));
@@ -1045,8 +1570,19 @@ function getDetailDialog(): HTMLDialogElement {
   });
 
   dialogEl.addEventListener("change", async (e) => {
-    const select = e.target as HTMLSelectElement;
+    const targetEl = e.target as HTMLInputElement | HTMLSelectElement;
     if (!currentGameId) return;
+
+    if (targetEl.id === "detail-note-img-input" && targetEl instanceof HTMLInputElement) {
+      const files = Array.from(targetEl.files ?? []);
+      targetEl.value = "";
+      if (files.length) {
+        void handleNoteImageFiles(files);
+      }
+      return;
+    }
+
+    const select = targetEl as HTMLSelectElement;
 
     if (select.id === "pt-status" && dialogEl) {
       const nextSt = select.value as GameStatus;
@@ -1141,13 +1677,74 @@ function getDetailDialog(): HTMLDialogElement {
     }
   });
 
+  // Drag & Drop over notes dropzone
+  dialogEl.addEventListener("dragover", (e) => {
+    const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#detail-notes-dropzone",
+    );
+    if (!dz) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    dz.classList.add("is-dragover");
+  });
+
+  dialogEl.addEventListener("dragleave", (e) => {
+    const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#detail-notes-dropzone",
+    );
+    if (!dz) return;
+    if (!dz.contains(e.relatedTarget as Node | null)) {
+      dz.classList.remove("is-dragover");
+    }
+  });
+
+  dialogEl.addEventListener("drop", (e) => {
+    const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#detail-notes-dropzone",
+    );
+    if (!dz) return;
+    e.preventDefault();
+    dz.classList.remove("is-dragover");
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length) {
+      void handleNoteImageFiles(files);
+    }
+  });
+
+  // Clipboard paste (Ctrl+V) for screenshots while detail dialog is open
+  if (!pasteListenerBound) {
+    pasteListenerBound = true;
+    document.addEventListener("paste", (e: ClipboardEvent) => {
+      if (!dialogEl?.open || !currentGameId) return;
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const imageFiles: File[] = [];
+      for (const item of items) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (!imageFiles.length) return;
+      e.preventDefault();
+      void handleNoteImageFiles(imageFiles);
+    });
+  }
+
   dialogEl.addEventListener("close", () => {
+    cleanupTrailerIframes();
     enrichAbort.abort();
+    noteImageHydrateToken += 1;
     currentGameId = null;
     replayFormOpen = false;
     editingPlaythroughId = null;
     refreshingIgdb = false;
     addingSimilarId = null;
+    activeTrailerIdx = 0;
+    uploadingNoteImagesCount = 0;
+    resolvedNoteImageUrls.clear();
+    if (dialogEl) {
+      dialogEl.innerHTML = "";
+    }
   });
 
   return dialogEl;
@@ -1162,6 +1759,7 @@ export function openDetailModal(
   currentGameId = gameId;
   replayFormOpen = Boolean(opts?.openReplayForm);
   editingPlaythroughId = null;
+  activeTrailerIdx = 0;
   const dlg = getDetailDialog();
   renderDetailContent(game, false);
   openDialog(dlg, replayFormOpen ? "#pt-platform" : "#detail-close-btn");

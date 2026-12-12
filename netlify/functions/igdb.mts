@@ -26,7 +26,8 @@ import {
 import { igdbRequestSchema, isSafeHttpUrl } from "../lib/validation.mts";
 
 const CACHE_STORE_NAME = "igdb-cache";
-const TOKEN_CACHE_KEY = "v4:twitch-oauth-token";
+const TOKEN_CACHE_KEY = "v5:twitch-oauth-token";
+const ARTWORK_SCHEMA_VERSION = 2;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 const SEARCH_TTL_MS = 30 * 60 * 1000; // 30 min
 const DETAILS_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -357,6 +358,14 @@ interface RawIgdbSimilarGame {
   rating?: number;
 }
 
+interface RawIgdbArtwork {
+  image_id?: string;
+  width?: number;
+  height?: number;
+  alpha_channel?: boolean;
+  artwork_type?: number | { id?: number; name?: string };
+}
+
 interface RawIgdbGame {
   id: number;
   name: string;
@@ -364,7 +373,7 @@ interface RawIgdbGame {
   game_type?: number | RawGameType;
   category?: number;
   cover?: { image_id?: string };
-  artworks?: Array<{ image_id?: string }>;
+  artworks?: RawIgdbArtwork[];
   screenshots?: Array<{ image_id?: string }>;
   summary?: string;
   genres?: Array<{ name?: string }>;
@@ -485,6 +494,63 @@ function extractImageIds(
   for (const item of items ?? []) {
     const id = item?.image_id?.trim();
     if (id && !out.includes(id)) {
+      out.push(id);
+      if (out.length >= max) break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Filters out transparent logos/stickers (`alpha_channel === true`), IGDB logo type
+ * (`artwork_type === 7`) and vertical artworks (`height > width`), then prioritizes
+ * landscape (`width > height`) artworks sorted by highest resolution (`width * height` desc).
+ */
+export function selectBannerArtworkIds(
+  artworks: RawIgdbArtwork[] | undefined,
+  max = 8,
+): string[] {
+  if (!artworks?.length) return [];
+
+  const eligible = artworks.filter((a) => {
+    const id = a?.image_id?.trim();
+    if (!id) return false;
+    if (a.alpha_channel === true) return false;
+    const typeId =
+      typeof a.artwork_type === "number"
+        ? a.artwork_type
+        : a.artwork_type && typeof a.artwork_type === "object"
+          ? a.artwork_type.id
+          : undefined;
+    if (typeId === 7) return false;
+    const hasDims =
+      typeof a.width === "number" &&
+      a.width > 0 &&
+      typeof a.height === "number" &&
+      a.height > 0;
+    if (hasDims && a.height! > a.width!) return false;
+    return true;
+  });
+
+  eligible.sort((a, b) => {
+    const aLandscape =
+      typeof a.width === "number" && typeof a.height === "number" && a.width > a.height
+        ? 1
+        : 0;
+    const bLandscape =
+      typeof b.width === "number" && typeof b.height === "number" && b.width > b.height
+        ? 1
+        : 0;
+    if (bLandscape !== aLandscape) return bLandscape - aLandscape;
+    const aArea = (a.width ?? 0) * (a.height ?? 0);
+    const bArea = (b.width ?? 0) * (b.height ?? 0);
+    return bArea - aArea;
+  });
+
+  const out: string[] = [];
+  for (const a of eligible) {
+    const id = a.image_id!.trim();
+    if (!out.includes(id)) {
       out.push(id);
       if (out.length >= max) break;
     }
@@ -631,7 +697,7 @@ function normalizeIgdbGamePayload(
   const { developer, developers, publishers } = extractCompanies(r.involved_companies);
   const { gameType, gameTypeId } = extractGameType(r);
   const screenshotImageIds = extractImageIds(r.screenshots, 12);
-  const artworkImageIds = extractImageIds(r.artworks, 8);
+  const artworkImageIds = selectBannerArtworkIds(r.artworks, 8);
   const releaseDate = unixToIsoDate(r.first_release_date);
   const platformReleases = options?.releaseDates
     ? extractPlatformReleases(options.releaseDates)
@@ -687,6 +753,7 @@ function normalizeIgdbGamePayload(
 
   if (options?.includeRich) {
     base.artworkImageIds = artworkImageIds;
+    base.artworkSchemaVersion = ARTWORK_SCHEMA_VERSION;
     base.themes = extractUniqueNames(r.themes);
     base.gameModes = extractUniqueNames(r.game_modes);
     base.timeToBeat = extractTimeToBeat(options.ttb);
@@ -709,6 +776,10 @@ const RICH_GAME_FIELDS = [
   "game_type.type",
   "cover.image_id",
   "artworks.image_id",
+  "artworks.width",
+  "artworks.height",
+  "artworks.alpha_channel",
+  "artworks.artwork_type",
   "screenshots.image_id",
   "summary",
   "genres.name",
@@ -872,7 +943,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
         return respondIgdb(req, { action: "search", results: [] });
       }
 
-      const cacheKey = `v4:search:${payload.limit}:${cleanQuery.toLowerCase()}`;
+      const cacheKey = `v5:search:${payload.limit}:${cleanQuery.toLowerCase()}`;
       const cached = await cacheGet<IgdbGame[]>(cacheKey);
       if (cached) {
         return respondIgdb(
@@ -899,7 +970,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
 
     // 2. DETAILS — single /v4/multiquery for game + time_to_beats + release_dates
     if (payload.action === "details") {
-      const cacheKey = `v4:details:${payload.igdbId}`;
+      const cacheKey = `v5:details:${payload.igdbId}`;
       const cached = await cacheGet<IgdbGame>(cacheKey);
       if (cached) {
         return respondIgdb(
@@ -984,7 +1055,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     if (payload.action === "releases") {
       const { year, month } = payload;
       const monthStr = String(month + 1).padStart(2, "0");
-      const cacheKey = `v4:releases:${year}-${monthStr}`;
+      const cacheKey = `v5:releases:${year}-${monthStr}`;
 
       const from = Math.floor(Date.UTC(year, month, 1, 0, 0, 0) / 1000);
       const to = Math.floor(Date.UTC(year, month + 1, 0, 23, 59, 59) / 1000);
@@ -1227,7 +1298,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     }
 
     // 5. SCREENSHOTS
-    const cacheKey = `v4:screenshots:${payload.igdbId}`;
+    const cacheKey = `v5:screenshots:${payload.igdbId}`;
     const cached = await cacheGet<string[]>(cacheKey);
     if (cached) {
       return respondIgdb(

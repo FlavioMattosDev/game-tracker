@@ -5,6 +5,7 @@ import {
   STATUS_ORDER,
 } from "../config/constants";
 import * as igdbService from "../services/igdb";
+import * as mediaService from "../services/media";
 import { store } from "../state/store";
 import type {
   Game,
@@ -12,6 +13,7 @@ import type {
   GameStatus,
   GameUpdateInput,
   IgdbGame,
+  NoteImage,
 } from "../types/models";
 import { diffDays, todayIso, validateDateRange } from "../utils/dates";
 import { debounce } from "../utils/dom";
@@ -21,6 +23,7 @@ import { showToast } from "../utils/toast";
 import { openAuthModal } from "./authModal";
 import { openConfirm } from "./confirmModal";
 import { openDetailModal } from "./detailModal";
+import { openLightbox } from "./lightbox";
 import {
   closeDialog,
   ensureDialogMount,
@@ -48,6 +51,9 @@ let acOpen = false;
 let saving = false;
 let bypassCloseGuard = false;
 let initialSnapshot = "";
+let gmUploadingNoteImages = 0;
+let gmNoteImageHydrateToken = 0;
+const gmResolvedNoteImageUrls = new Map<string, string>();
 
 const acAbort = igdbService.createAbortableController();
 const detailsAbort = igdbService.createAbortableController();
@@ -791,6 +797,8 @@ function getGameDialog(): HTMLDialogElement {
                     placeholder="Impressões, builds, progresso…"
                   ></textarea>
                 </div>
+
+                <div class="form-field full" id="gm-note-images-field" hidden></div>
               </div>
             </details>
           </div>
@@ -859,6 +867,245 @@ function unlinkIgdb(): void {
   updateIgdbPreview();
 }
 
+function hydrateGameModalNoteImages(images: NoteImage[]): void {
+  if (!dialogEl || !images.length) return;
+  const token = ++gmNoteImageHydrateToken;
+  const root = dialogEl;
+
+  for (const img of images) {
+    if (gmResolvedNoteImageUrls.has(img.id)) continue;
+    void mediaService
+      .resolveNoteImageUrl(img)
+      .then((objectUrl) => {
+        gmResolvedNoteImageUrls.set(img.id, objectUrl);
+        if (token !== gmNoteImageHydrateToken || !root.open) return;
+        const imgEl = root.querySelector<HTMLImageElement>(
+          `img[data-gm-note-img-id="${CSS.escape(img.id)}"]`,
+        );
+        const cardEl = root.querySelector<HTMLElement>(
+          `[data-gm-note-img-card="${CSS.escape(img.id)}"]`,
+        );
+        if (imgEl) imgEl.src = objectUrl;
+        if (cardEl) cardEl.classList.remove("is-loading", "is-error");
+      })
+      .catch(() => {
+        if (token !== gmNoteImageHydrateToken || !root.open) return;
+        const cardEl = root.querySelector<HTMLElement>(
+          `[data-gm-note-img-card="${CSS.escape(img.id)}"]`,
+        );
+        if (cardEl) {
+          cardEl.classList.remove("is-loading");
+          cardEl.classList.add("is-error");
+        }
+      });
+  }
+}
+
+function renderGameModalNoteImages(): void {
+  const host = dialogEl?.querySelector<HTMLElement>("#gm-note-images-field");
+  if (!host) return;
+  if (!editId) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+
+  const state = store.getState();
+  const game = state.games.find((g) => g.id === editId);
+  if (!game) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+
+  host.hidden = false;
+  const images = game.noteImages ?? [];
+  const maxImages = mediaService.MAX_NOTE_IMAGES_PER_GAME;
+  const isCloudAuth = Boolean(state.user && state.syncMode === "cloud");
+  const atLimit = images.length >= maxImages;
+  const uploading = gmUploadingNoteImages > 0;
+
+  host.innerHTML = `
+    <div class="note-images-block note-images-block--form note-images-dropzone" id="gm-notes-dropzone">
+      <div class="note-images-header">
+        <span class="note-images-title">
+          ${icon("image", "", 14)}
+          <span>Prints anexados</span>
+          <span class="note-images-count tabular">${images.length}/${maxImages}</span>
+        </span>
+        ${
+          isCloudAuth
+            ? `<div>
+                <input
+                  type="file"
+                  id="gm-note-img-input"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  hidden
+                />
+                <button
+                  type="button"
+                  class="btn-subtle btn-sm"
+                  id="gm-note-img-add"
+                  ${uploading || atLimit ? "disabled" : ""}
+                >
+                  ${icon("plus", "", 13)}
+                  <span>${atLimit ? "Limite atingido" : "Adicionar print"}</span>
+                </button>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${
+        uploading
+          ? `<div class="note-images-progress" role="status" aria-live="polite">
+              <progress class="gv-spinner" aria-hidden="true"></progress>
+              <span>Enviando print…${gmUploadingNoteImages > 1 ? ` (${gmUploadingNoteImages} restantes)` : ""}</span>
+            </div>`
+          : ""
+      }
+
+      ${
+        images.length > 0
+          ? `<div class="note-images-grid">
+              ${images
+                .map((img, idx) => {
+                  const cachedUrl = gmResolvedNoteImageUrls.get(img.id) ?? "";
+                  return `<div class="note-image-card${cachedUrl ? "" : " is-loading"}" data-gm-note-img-card="${esc(img.id)}">
+                    <button
+                      type="button"
+                      class="note-image-open"
+                      data-gm-note-img-open="${idx}"
+                      aria-label="Ampliar print ${idx + 1} de ${images.length}"
+                    >
+                      <span class="note-image-skeleton" aria-hidden="true"></span>
+                      <span class="note-image-error-msg" aria-hidden="true">Erro ao carregar</span>
+                      <img
+                        class="note-image-thumb"
+                        data-gm-note-img-id="${esc(img.id)}"
+                        ${cachedUrl ? `src="${esc(cachedUrl)}"` : ""}
+                        alt="${esc(img.caption || `Print pessoal ${idx + 1} de ${game.title}`)}"
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="note-image-del"
+                      data-gm-note-img-del="${esc(img.id)}"
+                      aria-label="Remover print ${idx + 1}"
+                      title="Remover print"
+                    >
+                      ${icon("close", "", 12)}
+                    </button>
+                  </div>`;
+                })
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      ${
+        !isCloudAuth
+          ? `<p class="note-images-auth-hint">
+              ${icon("cloud-off", "", 13)}
+              <span>Entre na sua conta para anexar prints na nuvem.</span>
+            </p>`
+          : !atLimit
+            ? `<p class="note-images-hint">
+                ${
+                  images.length === 0
+                    ? `Arraste imagens aqui ou clique em <strong>Adicionar print</strong> (salvo automaticamente na nuvem).`
+                    : `Arraste mais imagens aqui ou clique em <strong>Adicionar print</strong>.`
+                }
+              </p>`
+            : ""
+      }
+    </div>
+  `;
+
+  hydrateGameModalNoteImages(images);
+}
+
+async function handleGameModalNoteImageFiles(files: File[]): Promise<void> {
+  if (!editId || !files.length) return;
+  const gameId = editId;
+  const state = store.getState();
+
+  if (state.syncMode !== "cloud" || !state.user) {
+    showToast("Entre na sua conta para anexar prints na nuvem.", {
+      tone: "warning",
+    });
+    return;
+  }
+
+  const imageFiles = files.filter(
+    (f) => f && f.size > 0 && (!f.type || f.type.startsWith("image/")),
+  );
+  if (!imageFiles.length) {
+    showToast("Selecione arquivos de imagem (PNG, JPG ou WebP).", {
+      tone: "warning",
+    });
+    return;
+  }
+
+  const currentGame = state.games.find((g) => g.id === gameId);
+  if (!currentGame) return;
+
+  const remaining = Math.max(
+    0,
+    mediaService.MAX_NOTE_IMAGES_PER_GAME - (currentGame.noteImages?.length ?? 0),
+  );
+  if (remaining <= 0) {
+    showToast(
+      `Limite máximo de ${mediaService.MAX_NOTE_IMAGES_PER_GAME} prints por jogo atingido.`,
+      { tone: "warning" },
+    );
+    return;
+  }
+
+  const queue = imageFiles.slice(0, remaining);
+  gmUploadingNoteImages += queue.length;
+  renderGameModalNoteImages();
+
+  let uploadedCount = 0;
+  let lastError: string | null = null;
+
+  for (const file of queue) {
+    try {
+      const uploaded = await store.addNoteImage(gameId, file);
+      uploadedCount += 1;
+      try {
+        const resolved = await mediaService.resolveNoteImageUrl(uploaded);
+        gmResolvedNoteImageUrls.set(uploaded.id, resolved);
+      } catch {
+        // Will hydrate asynchronously
+      }
+    } catch (err) {
+      lastError =
+        err instanceof Error ? err.message : "Erro ao enviar print.";
+    } finally {
+      gmUploadingNoteImages = Math.max(0, gmUploadingNoteImages - 1);
+      if (editId === gameId && dialogEl?.open) {
+        renderGameModalNoteImages();
+      }
+    }
+  }
+
+  if (uploadedCount > 0) {
+    showToast(
+      uploadedCount === 1
+        ? "Print anexado!"
+        : `${uploadedCount} prints anexados!`,
+      { tone: "success" },
+    );
+  }
+  if (lastError) {
+    showToast(lastError, { tone: "error" });
+  }
+}
+
 function bindGameDialogEvents(): void {
   if (!dialogEl) return;
 
@@ -871,6 +1118,9 @@ function bindGameDialogEvents(): void {
   dialogEl.addEventListener("close", () => {
     closeAutocomplete();
     detailsAbort.abort();
+    gmNoteImageHydrateToken += 1;
+    gmUploadingNoteImages = 0;
+    gmResolvedNoteImageUrls.clear();
   });
 
   // Title + IGDB Search-First autocomplete
@@ -945,6 +1195,115 @@ function bindGameDialogEvents(): void {
       const id = existingBtn.dataset.gmOpenExisting;
       closeWithoutConfirm();
       openDetailModal(id);
+      return;
+    }
+
+    if (target.closest("#gm-note-img-add")) {
+      dialogEl?.querySelector<HTMLInputElement>("#gm-note-img-input")?.click();
+      return;
+    }
+
+    const gmDelImgBtn = target.closest<HTMLButtonElement>("[data-gm-note-img-del]");
+    if (gmDelImgBtn?.dataset.gmNoteImgDel && editId) {
+      const imageId = gmDelImgBtn.dataset.gmNoteImgDel;
+      const targetGameId = editId;
+      void (async () => {
+        const confirmed = await openConfirm({
+          title: "Remover print?",
+          message: "Deseja remover este print anexado às notas pessoais?",
+          confirmLabel: "Remover",
+          cancelLabel: "Cancelar",
+          tone: "danger",
+        });
+        if (!confirmed || editId !== targetGameId) return;
+        try {
+          await store.removeNoteImage(targetGameId, imageId);
+          gmResolvedNoteImageUrls.delete(imageId);
+          renderGameModalNoteImages();
+          showToast("Print removido.", { tone: "info" });
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : "Erro ao remover print.",
+            { tone: "error" },
+          );
+        }
+      })();
+      return;
+    }
+
+    const gmOpenImgBtn = target.closest<HTMLButtonElement>("[data-gm-note-img-open]");
+    if (gmOpenImgBtn && editId) {
+      const clickedIdx = Number(gmOpenImgBtn.dataset.gmNoteImgOpen || 0);
+      const game = store.getState().games.find((g) => g.id === editId);
+      const imgs = game?.noteImages ?? [];
+      if (!imgs.length) return;
+      void (async () => {
+        const resolvedList: string[] = [];
+        let mappedIdx = 0;
+        for (let i = 0; i < imgs.length; i += 1) {
+          const img = imgs[i];
+          let url = gmResolvedNoteImageUrls.get(img.id);
+          if (!url) {
+            try {
+              url = await mediaService.resolveNoteImageUrl(img);
+              gmResolvedNoteImageUrls.set(img.id, url);
+            } catch {
+              continue;
+            }
+          }
+          if (i === clickedIdx) mappedIdx = resolvedList.length;
+          resolvedList.push(url);
+        }
+        if (resolvedList.length) {
+          openLightbox(resolvedList, mappedIdx);
+        } else {
+          showToast("Não foi possível abrir o print.", { tone: "error" });
+        }
+      })();
+    }
+  });
+
+  dialogEl.addEventListener("change", (e) => {
+    const input = e.target;
+    if (input instanceof HTMLInputElement && input.id === "gm-note-img-input") {
+      const files = Array.from(input.files ?? []);
+      input.value = "";
+      if (files.length) {
+        void handleGameModalNoteImageFiles(files);
+      }
+    }
+  });
+
+  dialogEl.addEventListener("dragover", (e) => {
+    const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#gm-notes-dropzone",
+    );
+    if (!dz) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    dz.classList.add("is-dragover");
+  });
+
+  dialogEl.addEventListener("dragleave", (e) => {
+    const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#gm-notes-dropzone",
+    );
+    if (!dz) return;
+    if (!dz.contains(e.relatedTarget as Node | null)) {
+      dz.classList.remove("is-dragover");
+    }
+  });
+
+  dialogEl.addEventListener("drop", (e) => {
+    const dz = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "#gm-notes-dropzone",
+    );
+    if (!dz) return;
+    e.preventDefault();
+    dz.classList.remove("is-dragover");
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length) {
+      void handleGameModalNoteImageFiles(files);
     }
   });
 
@@ -1259,7 +1618,8 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
       (game.dateStart ||
         game.dateEnd ||
         (game.tags && game.tags.length > 0) ||
-        game.notes?.trim()),
+        game.notes?.trim() ||
+        (game.noteImages && game.noteImages.length > 0)),
   );
   detailsSection.open = hasSecondaryContent;
   advSection.open = Boolean(game?.coverUrl);
@@ -1278,6 +1638,7 @@ function populateDialog(game: Game | null, prefill?: OpenAddGamePrefill): void {
   refreshTagSelectorDom();
   updateIgdbPreview();
   updateDateDuration();
+  renderGameModalNoteImages();
   closeAutocomplete();
 
   // Capture clean baseline for dirty-form confirmation guard

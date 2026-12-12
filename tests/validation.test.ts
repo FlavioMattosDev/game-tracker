@@ -4,11 +4,13 @@ import {
   gameCreateSchema,
   gameUpdateSchema,
   igdbRequestSchema,
+  isAllowedNoteImageUrl,
   isSafeHttpsUrl,
   isSafeHttpUrl,
   isValidIsoDate,
   listCreateSchema,
   listEntryInputSchema,
+  noteImageSchema,
   playthroughSchema,
   sanitizeImportedGame,
   sanitizeImportedList,
@@ -246,5 +248,54 @@ describe("backend netlify/lib/validation.mts", () => {
     expect(list?.color).toBe("#10B981");
     expect(list?.entries[0].entryKey).toBe("igdb:42");
     expect(list?.entries[0].coverUrl).toBeNull();
+  });
+
+  it("validates noteImageSchema, max 12 images, and clearing noteImages on PATCH", () => {
+    expect(isAllowedNoteImageUrl("/api/media?gameId=g1&id=m1")).toBe(true);
+    expect(isAllowedNoteImageUrl("https://cdn.example.com/shot.webp")).toBe(true);
+    expect(isAllowedNoteImageUrl("http://cdn.example.com/shot.webp")).toBe(false);
+    expect(isAllowedNoteImageUrl("javascript:alert(1)")).toBe(false);
+    expect(isAllowedNoteImageUrl("/api/media?gameId=../etc&id=1")).toBe(false);
+
+    const okImg = noteImageSchema.safeParse({
+      id: "m1",
+      url: "/api/media?gameId=g1&id=m1",
+      caption: "  Boss fight! ",
+      width: 1600,
+      height: 900,
+      sizeBytes: 185000,
+      createdAt: "2026-04-01T12:00:00.000Z",
+    });
+    expect(okImg.success).toBe(true);
+    if (okImg.success) {
+      expect(okImg.data.caption).toBe("Boss fight!");
+    }
+
+    const tooMany = Array.from({ length: 13 }, (_, i) => ({
+      id: `m-${i}`,
+      url: `/api/media?gameId=g1&id=m-${i}`,
+      createdAt: "2026-04-01T12:00:00.000Z",
+    }));
+    expect(
+      gameCreateSchema.safeParse({ title: "Elden Ring", noteImages: tooMany }).success,
+    ).toBe(false);
+
+    const clearNotes = gameUpdateSchema.safeParse({ noteImages: null });
+    expect(clearNotes.success).toBe(true);
+    if (clearNotes.success) {
+      expect(clearNotes.data.noteImages).toBeNull();
+    }
+
+    const sanitized = sanitizeImportedGame({
+      title: "Elden Ring",
+      noteImages: [
+        { id: "ok1", url: "/api/media?gameId=g1&id=ok1", createdAt: "2026-04-01T00:00:00Z" },
+        { id: "bad1", url: "javascript:evil()", createdAt: "2026-04-01T00:00:00Z" },
+      ],
+      igdb: { id: 119133, name: "Elden Ring", artworkSchemaVersion: 2 },
+    });
+    expect(sanitized?.noteImages).toHaveLength(1);
+    expect(sanitized?.noteImages?.[0].id).toBe("ok1");
+    expect(sanitized?.igdb?.artworkSchemaVersion).toBe(2);
   });
 });

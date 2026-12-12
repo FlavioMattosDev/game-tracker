@@ -4,6 +4,7 @@ import type {
   GameList,
   IgdbGame,
   ListEntry,
+  NoteImage,
   Playthrough,
   UserMeta,
 } from "../../src/types/models.ts";
@@ -53,6 +54,15 @@ export function isSafeHttpsUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isAllowedNoteImageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (trimmed.startsWith("/api/media?") && !trimmed.includes("..")) {
+    return true;
+  }
+  return isSafeHttpsUrl(trimmed);
 }
 
 export function sanitizeOptionalUrl(
@@ -247,6 +257,7 @@ export const igdbGameSchema: z.ZodType<IgdbGame> = z
     youtubeVideoIds: stringList(64, 10),
     platformReleases: z.array(igdbReleasePlatformDateSchema).max(50).optional(),
     syncedAt: z.number().int().positive().optional(),
+    artworkSchemaVersion: z.number().int().positive().max(100).optional(),
   })
   .transform((val): IgdbGame => {
     const coverImageId = val.coverImageId || extractImageIdFromIgdbUrl(val.cover_url);
@@ -302,6 +313,36 @@ export const playthroughSchema: z.ZodType<Playthrough> = z
     },
   );
 
+export const noteImageSchema: z.ZodType<NoteImage> = z.object({
+  id: z.string().trim().min(1).max(100),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2048)
+    .refine((v) => isAllowedNoteImageUrl(v), {
+      message: "URL do print deve ser /api/media?... ou https://",
+    }),
+  caption: z
+    .string()
+    .max(200)
+    .optional()
+    .transform((v) => {
+      const clean = v?.trim();
+      return clean ? clean : undefined;
+    }),
+  width: z.number().int().positive().max(16000).optional(),
+  height: z.number().int().positive().max(16000).optional(),
+  sizeBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
+  createdAt: z
+    .string()
+    .trim()
+    .min(1)
+    .max(64)
+    .optional()
+    .default(() => new Date().toISOString()),
+});
+
 export const gameCreateSchema = z
   .object({
     id: z.string().trim().min(1).max(100).optional(),
@@ -318,6 +359,7 @@ export const gameCreateSchema = z
     coverUrl: safeHttpsUrlSchema.optional().transform((v) => (v ? v : undefined)),
     igdb: igdbGameSchema.nullable().optional().transform((v) => v ?? undefined),
     playthroughs: z.array(playthroughSchema).max(100).optional(),
+    noteImages: z.array(noteImageSchema).max(12).optional(),
     createdAt: z.number().int().positive().optional(),
   })
   .refine(
@@ -351,6 +393,7 @@ export const gameUpdateSchema = z
       .transform((v) => (v === undefined ? undefined : v ? v : null)),
     igdb: igdbGameSchema.nullable().optional(),
     playthroughs: z.array(playthroughSchema).max(100).nullable().optional(),
+    noteImages: z.array(noteImageSchema).max(12).nullable().optional(),
     version: z.number().int().positive().optional(),
   })
   .refine(
@@ -702,6 +745,21 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
 
   const playthroughs = sanitizeImportedPlaythroughs(g.playthroughs);
 
+  let noteImages: NoteImage[] | undefined;
+  if (Array.isArray(g.noteImages) && g.noteImages.length > 0) {
+    const validImgs: NoteImage[] = [];
+    const seenImgIds = new Set<string>();
+    for (const rawImg of g.noteImages) {
+      const parsedImg = noteImageSchema.safeParse(rawImg);
+      if (parsedImg.success && !seenImgIds.has(parsedImg.data.id)) {
+        seenImgIds.add(parsedImg.data.id);
+        validImgs.push(parsedImg.data);
+        if (validImgs.length >= 12) break;
+      }
+    }
+    if (validImgs.length) noteImages = validImgs;
+  }
+
   return {
     id,
     title,
@@ -717,6 +775,7 @@ export function sanitizeImportedGame(raw: unknown): Game | null {
     coverUrl,
     igdb,
     playthroughs,
+    noteImages,
     createdAt,
     updatedAt: now,
     version: 1,

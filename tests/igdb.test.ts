@@ -470,4 +470,43 @@ describe("netlify/functions/igdb.mts proxy handler", () => {
     expect(body.game.youtubeVideoIds).toEqual(["abc123"]);
     expect(body.game.platformReleases[0]).toMatchObject({ platform: "SNES", human: "Mar 11, 1995" });
   });
+
+  it("filters out alpha logos, artwork_type=7, and vertical artworks, prioritizing highest-res landscape + artworkSchemaVersion=2", async () => {
+    const { selectBannerArtworkIds } = await import("../netlify/functions/igdb.mts");
+
+    const filtered = selectBannerArtworkIds([
+      { image_id: "ar_logo_alpha", width: 1920, height: 1080, alpha_channel: true, artwork_type: 1 },
+      { image_id: "ar_logo_type7", width: 1920, height: 1080, alpha_channel: false, artwork_type: 7 },
+      { image_id: "ar_logo_type7_obj", width: 1920, height: 1080, artwork_type: { id: 7, name: "Game logo" } },
+      { image_id: "ar_vertical", width: 800, height: 1200, alpha_channel: false, artwork_type: 2 },
+      { image_id: "ar_small_hd", width: 1280, height: 720, alpha_channel: false, artwork_type: 2 },
+      { image_id: "ar_square", width: 1000, height: 1000, alpha_channel: false, artwork_type: 2 },
+      { image_id: "ar_4k_banner", width: 3840, height: 2160, alpha_channel: false, artwork_type: 1 },
+    ]);
+
+    expect(filtered).toEqual(["ar_4k_banner", "ar_small_hd", "ar_square"]);
+
+    const norm = normalizeIgdbGame({
+      id: 119133,
+      name: "Elden Ring",
+      artworkImageIds: filtered,
+      artworkSchemaVersion: 2,
+    });
+    expect(norm?.artworkImageIds).toEqual(["ar_4k_banner", "ar_small_hd", "ar_square"]);
+    expect(norm?.artworkSchemaVersion).toBe(2);
+  });
+
+  it("detects PNG, JPEG, and WebP magic bytes and rejects forged payloads in media handler", async () => {
+    const { detectImageMimeFromMagicBytes } = await import("../netlify/functions/media.mts");
+
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+    const fakeSvg = new TextEncoder().encode("<svg onload=alert(1)></svg>");
+
+    expect(detectImageMimeFromMagicBytes(png)).toBe("image/png");
+    expect(detectImageMimeFromMagicBytes(jpg)).toBe("image/jpeg");
+    expect(detectImageMimeFromMagicBytes(webp)).toBe("image/webp");
+    expect(detectImageMimeFromMagicBytes(fakeSvg)).toBeNull();
+  });
 });

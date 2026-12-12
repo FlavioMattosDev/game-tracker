@@ -18,6 +18,7 @@ import type {
   GameListUpdateInput,
   GameUpdateInput,
   ListEntry,
+  NoteImage,
   SyncStatus,
   UserMeta,
   UserMetaPatch,
@@ -28,12 +29,81 @@ import { normalizeTag, safeHexColor } from "../utils/sanitize";
 import {
   applyBackupToDataset,
   buildBackupPayload,
-  sanitizeGame,
+  sanitizeGame as sanitizeBaseGame,
   sanitizeList,
   sanitizeListEntry,
   sanitizeMetaPatch,
   sanitizeTags,
 } from "./backup";
+
+function isAllowedNoteImageUrl(raw: string): boolean {
+  if (raw.startsWith("/api/media?")) return true;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeNoteImages(raw: unknown): NoteImage[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: NoteImage[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const img = item as Record<string, unknown>;
+    const id = typeof img.id === "string" ? img.id.trim().slice(0, 100) : "";
+    const url = typeof img.url === "string" ? img.url.trim().slice(0, 2048) : "";
+    if (!id || !url || seen.has(id) || !isAllowedNoteImageUrl(url)) continue;
+    seen.add(id);
+    const caption =
+      typeof img.caption === "string" && img.caption.trim()
+        ? img.caption.trim().slice(0, 200)
+        : undefined;
+    const width =
+      typeof img.width === "number" && Number.isFinite(img.width) && img.width > 0
+        ? Math.round(img.width)
+        : undefined;
+    const height =
+      typeof img.height === "number" && Number.isFinite(img.height) && img.height > 0
+        ? Math.round(img.height)
+        : undefined;
+    const sizeBytes =
+      typeof img.sizeBytes === "number" && Number.isFinite(img.sizeBytes) && img.sizeBytes > 0
+        ? Math.round(img.sizeBytes)
+        : undefined;
+    const createdAt =
+      typeof img.createdAt === "string" && img.createdAt.trim()
+        ? img.createdAt.trim().slice(0, 64)
+        : new Date().toISOString();
+    out.push({
+      id,
+      url,
+      ...(caption ? { caption } : {}),
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+      ...(sizeBytes ? { sizeBytes } : {}),
+      createdAt,
+    });
+    if (out.length >= 12) break;
+  }
+  return out.length ? out : undefined;
+}
+
+function sanitizeGame(raw: unknown, index = 0): Game | null {
+  const base = sanitizeBaseGame(raw, index);
+  if (!base) return null;
+  if (raw && typeof raw === "object") {
+    const noteImages = sanitizeNoteImages(
+      (raw as Record<string, unknown>).noteImages,
+    );
+    if (noteImages?.length) {
+      base.noteImages = noteImages;
+    }
+  }
+  return base;
+}
 
 export type StorageMode = "cloud" | "local";
 
@@ -484,6 +554,10 @@ function applyGamePatchLocally(existing: Game, patch: GameUpdateInput): Game {
       patch.playthroughs !== undefined
         ? (patch.playthroughs ?? [])
         : existing.playthroughs,
+    noteImages:
+      patch.noteImages !== undefined
+        ? (patch.noteImages ?? [])
+        : existing.noteImages,
     id: existing.id,
     createdAt: existing.createdAt,
     updatedAt: Date.now(),

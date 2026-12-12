@@ -455,6 +455,13 @@ export function normalizeIgdbGame(raw: unknown): IgdbGame | null {
   if (typeof r.syncedAt === "number" && Number.isFinite(r.syncedAt)) {
     result.syncedAt = Math.trunc(r.syncedAt);
   }
+  if (
+    typeof r.artworkSchemaVersion === "number" &&
+    Number.isInteger(r.artworkSchemaVersion) &&
+    r.artworkSchemaVersion > 0
+  ) {
+    result.artworkSchemaVersion = r.artworkSchemaVersion;
+  }
 
   return result;
 }

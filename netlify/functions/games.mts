@@ -1,3 +1,4 @@
+import { getStore } from "@netlify/blobs";
 import type { Config, Context } from "@netlify/functions";
 import type { Game } from "../../src/types/models.ts";
 import { requireUser } from "../lib/auth.mts";
@@ -69,6 +70,8 @@ export default async (req: Request, context: Context): Promise<Response> => {
             igdb: g.igdb,
             playthroughs:
               g.playthroughs && g.playthroughs.length ? g.playthroughs : undefined,
+            noteImages:
+              g.noteImages && g.noteImages.length ? g.noteImages : undefined,
             createdAt: prev?.createdAt ?? g.createdAt ?? now,
             updatedAt: now,
             version: prev ? (prev.version ?? 1) + 1 : 1,
@@ -159,6 +162,13 @@ export default async (req: Request, context: Context): Promise<Response> => {
               ? undefined
               : patch.playthroughs;
 
+        const nextNoteImages =
+          patch.noteImages === undefined
+            ? existing.noteImages
+            : patch.noteImages === null || patch.noteImages.length === 0
+              ? undefined
+              : patch.noteImages;
+
         const updated: Game = {
           ...existing,
           title: patch.title ?? existing.title,
@@ -182,6 +192,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
               ? existing.igdb
               : patch.igdb ?? undefined,
           playthroughs: nextPlaythroughs,
+          noteImages: nextNoteImages,
           updatedAt: Date.now(),
           version: currentVersion + 1,
         };
@@ -234,6 +245,19 @@ export default async (req: Request, context: Context): Promise<Response> => {
       if (!deleted) {
         return errorResponse("Jogo não encontrado.", 404, "NOT_FOUND");
       }
+
+      // Clean up any note screenshot blobs stored under `${user.id}/${gameId}/`
+      try {
+        const mediaStore = getStore("gamevault-media");
+        const prefix = `${user.id}/${gameId}/`;
+        const { blobs } = await mediaStore.list({ prefix });
+        if (blobs.length > 0) {
+          await Promise.allSettled(blobs.map((b) => mediaStore.delete(b.key)));
+        }
+      } catch {
+        // Non-fatal in local environments where Blobs is unavailable
+      }
+
       return jsonResponse({ ok: true, id: gameId });
     }
 

@@ -13,6 +13,7 @@ import type {
   IgdbErrorKind,
   IgdbGame,
   ListEntry,
+  NoteImage,
   PageRoute,
   Playthrough,
   SortOption,
@@ -32,6 +33,7 @@ import { clampHours, normalizeTag } from "../utils/sanitize";
 import * as authService from "../services/auth";
 import { downloadBackupJson } from "../services/backup";
 import * as igdbService from "../services/igdb";
+import * as mediaService from "../services/media";
 import {
   ConflictError,
   storage,
@@ -592,6 +594,7 @@ class GameVaultStore {
     } finally {
       storage.clearLocalCacheOnLogout();
       igdbService.clearIgdbCaches();
+      mediaService.clearMediaCache();
       this.setState({
         user: null,
         games: [],
@@ -955,6 +958,12 @@ class GameVaultStore {
           ? effectivePatch.playthroughs
           : undefined
         : existing.playthroughs;
+    const nextNoteImages =
+      effectivePatch.noteImages !== undefined
+        ? effectivePatch.noteImages && effectivePatch.noteImages.length
+          ? effectivePatch.noteImages
+          : undefined
+        : existing.noteImages;
 
     const optimistic: Game = {
       ...existing,
@@ -983,6 +992,7 @@ class GameVaultStore {
           ? (effectivePatch.igdb ?? undefined)
           : existing.igdb,
       playthroughs: nextPlaythroughs,
+      noteImages: nextNoteImages,
       updatedAt: Date.now(),
     };
 
@@ -1124,6 +1134,63 @@ class GameVaultStore {
     return this.updateGame(gameId, {
       playthroughs: nextPlaythroughs.length ? nextPlaythroughs : null,
     });
+  }
+
+  async addNoteImage(
+    gameId: string,
+    file: File | Blob,
+    caption?: string,
+  ): Promise<NoteImage> {
+    const existing = this.state.games.find((g) => g.id === gameId);
+    if (!existing) throw new Error("Jogo não encontrado.");
+
+    if (this.state.syncMode !== "cloud" || !this.state.user) {
+      throw new Error("Entre na sua conta para anexar prints na nuvem.");
+    }
+
+    const currentCount = existing.noteImages?.length ?? 0;
+    if (currentCount >= mediaService.MAX_NOTE_IMAGES_PER_GAME) {
+      throw new Error(
+        `Limite máximo de ${mediaService.MAX_NOTE_IMAGES_PER_GAME} prints por jogo atingido.`,
+      );
+    }
+
+    const uploaded = await mediaService.uploadNoteImage(gameId, file, caption);
+    try {
+      const latest = this.state.games.find((g) => g.id === gameId);
+      const currentImages = latest?.noteImages ?? [];
+      if (currentImages.length >= mediaService.MAX_NOTE_IMAGES_PER_GAME) {
+        throw new Error(
+          `Limite máximo de ${mediaService.MAX_NOTE_IMAGES_PER_GAME} prints por jogo atingido.`,
+        );
+      }
+      await this.updateGame(gameId, {
+        noteImages: [...currentImages, uploaded],
+      });
+      return uploaded;
+    } catch (err) {
+      // Best-effort cleanup of the uploaded blob if persisting metadata failed
+      void mediaService.deleteNoteImage(gameId, uploaded.id).catch(() => {});
+      throw err;
+    }
+  }
+
+  async removeNoteImage(gameId: string, imageId: string): Promise<void> {
+    const existing = this.state.games.find((g) => g.id === gameId);
+    if (!existing) throw new Error("Jogo não encontrado.");
+
+    const nextImages = (existing.noteImages ?? []).filter(
+      (img) => img.id !== imageId,
+    );
+    await this.updateGame(gameId, {
+      noteImages: nextImages.length ? nextImages : null,
+    });
+
+    try {
+      await mediaService.deleteNoteImage(gameId, imageId);
+    } catch {
+      // Non-fatal: game metadata was already updated and orphaned blobs are cleaned on game delete
+    }
   }
 
   async quickAddHours(id: string, delta: number): Promise<Game> {
